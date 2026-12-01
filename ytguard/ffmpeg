@@ -1,0 +1,29 @@
+#!/bin/sh
+# ffmpeg as yt-dlp sees it (yt-dlp --ffmpeg-location points here). It passes media URLs from pages that
+# strangers control; the bot's filtering proxy covers http and https, but ffmpeg can also open rtsp://,
+# tcp://, udp://, rtmp:// and friends with sockets of its own. So network inputs are refused unless
+# they are http(s), which ffmpeg sends through the proxy (http_proxy in its environment) with a
+# protocol whitelist. Local inputs (file:, plain paths) pass unchanged.
+REAL="${FFMPEG_REAL:-/usr/bin/ffmpeg}"
+n=$#
+i=0
+while [ "$i" -lt "$n" ]; do
+    a="$1"; shift; i=$((i + 1))
+    if [ "$a" = "-i" ] && [ "$i" -lt "$n" ]; then
+        v="$1"; shift; i=$((i + 1))
+        case "$v" in
+            http://*|https://*)
+                set -- "$@" -protocol_whitelist http,https,tls,tcp,crypto,httpproxy -i "$v" ;;
+            file:*)
+                set -- "$@" -i "$v" ;;
+            *)
+                case "${v%%/*}" in
+                    *:*) echo "ffmpeg guard: input protocol not allowed: ${v%%:*}" >&2; exit 1 ;;
+                esac
+                set -- "$@" -i "$v" ;;
+        esac
+    else
+        set -- "$@" "$a"
+    fi
+done
+exec "$REAL" "$@"
