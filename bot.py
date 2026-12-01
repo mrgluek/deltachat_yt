@@ -1310,8 +1310,13 @@ async def _slot(sem: threading.BoundedSemaphore, wait: float | None):
 def _kill_group(proc) -> None:
     """SIGKILL the whole process group of a child started with start_new_session=True (yt-dlp with
     its ffmpeg and deno children), not just the parent."""
+    pid = getattr(proc, "pid", None)
+    # Only ever a real child's own group: never pid 0 or 1, never our own process or group (a stand-in
+    # process object in a test, or a bug, must not be able to signal the bot itself or the host's init).
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 1 or pid in (os.getpid(), os.getpgrp()):
+        return
     try:
-        os.killpg(proc.pid, signal.SIGKILL)
+        os.killpg(pid, signal.SIGKILL)
         with _proc_stats_lock:
             _proc_stats["killed_groups"] += 1
     except (ProcessLookupError, PermissionError, OSError):

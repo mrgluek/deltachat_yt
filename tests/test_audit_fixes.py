@@ -88,6 +88,17 @@ class Base(unittest.TestCase):
 
 # ───────────────────────────── H1 ─────────────────────────────
 
+class TestKillGroupSafety(unittest.TestCase):
+    @unittest.skipUnless(NEW, "NEW-ONLY")
+    def test_only_real_child_groups_are_signalled(self):
+        with patch("os.killpg") as killpg:
+            for pid in (None, 0, 1, True, MagicMock(), "12", os.getpid(), os.getpgrp()):
+                bot._kill_group(SimpleNamespace(pid=pid))
+            killpg.assert_not_called()
+            bot._kill_group(SimpleNamespace(pid=os.getpid() + 100000))
+            killpg.assert_called_once()
+
+
 class TestH1ConcurrencyAcrossThreads(Base):
     def test_more_downloads_than_slots_from_many_threads_all_finish(self):
         """8 downloads at once from 8 threads, each on its own event loop, with 5 slots: every one finishes."""
