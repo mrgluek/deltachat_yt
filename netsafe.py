@@ -653,7 +653,10 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
             if len(parts) != 3:
                 client.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
                 return
-            method, target, _version = parts
+            method, target, version = parts
+            if not re.fullmatch(r"[A-Z]{3,10}", method) or version not in ("HTTP/1.1", "HTTP/1.0") or any(c in target for c in "\r\n\0 "):
+                client.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                return
             try:
                 if method == "CONNECT":
                     host, port = _split_hostport(target, 443)
@@ -849,14 +852,16 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
                     raise OSError("unexpected protocol switch")
                 client.sendall("\r\n".join(lines).encode("latin-1") + b"\r\n\r\n" + buf)
                 return self._pump(client, remote)  # a protocol switch the client asked for: plain relay
-            kept = [ln for ln in lines[1:] if ln.split(":", 1)[0].strip().lower() not in _HOP_HEADERS]
-            kept.append("Connection: close")
-            client.sendall("\r\n".join([lines[0]] + kept).encode("latin-1") + b"\r\n\r\n")
             if 100 <= code < 200:
+                # interim answers (100, 103, ...) are not passed on: the client sent no Expect, and a client
+                # that takes a 103 for the final answer would be confused. The real answer follows.
                 interim += 1
                 if interim > 5:
                     raise OSError("too many interim responses")
-                continue  # the real answer follows; whatever is already in buf is its head
+                continue
+            kept = [ln for ln in lines[1:] if ln.split(":", 1)[0].strip().lower() not in _HOP_HEADERS]
+            kept.append("Connection: close")
+            client.sendall("\r\n".join([lines[0]] + kept).encode("latin-1") + b"\r\n\r\n")
             break
         if buf:
             client.sendall(buf)

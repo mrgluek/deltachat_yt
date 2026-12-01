@@ -24,7 +24,7 @@ while [ "$i" -lt "$n" ]; do
                 # cannot normally make yt-dlp pass a file: URL at all)
                 case "${v#file:}" in
                     *..*) echo "ffmpeg guard: input not allowed: ${v%%:*}" >&2; exit 1 ;;
-                    /tmp/*|/app/data/*) ;;
+                    "${TMPDIR:-/tmp}"/*|/tmp/*|/app/data/*) ;;
                     /*) echo "ffmpeg guard: input not allowed: ${v%%:*}" >&2; exit 1 ;;
                 esac
                 set -- "$@" -i "$v" ;;

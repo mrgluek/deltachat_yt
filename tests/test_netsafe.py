@@ -400,6 +400,12 @@ class ProxyTests(LocalNetwork):
             s.close()
         self.assertEqual(origin.requests, ["POST /p HTTP/1.1"])
 
+    def test_malformed_request_lines_are_refused(self):
+        with netsafe.SafeProxy() as proxy:
+            for line in (b"GE\nX-Injected: 1 http://pub.example.org:81/ HTTP/1.1\r\n\r\n", b"get http://pub.example.org:81/ HTTP/1.1\r\n\r\n",
+                         b"GET http://pub.example.org:81/ HTTP/2\r\n\r\n", b"GET http://pub.example.org:81/\x00 HTTP/1.1\r\n\r\n"):
+                self.assertIn(b"400", self._raw(proxy, line), line)
+
     def test_chunked_request_bodies_are_refused(self):
         with netsafe.SafeProxy() as proxy:
             s = socket.create_connection(("127.0.0.1", proxy.server_address[1]), timeout=5)
@@ -503,8 +509,9 @@ class ProxyTests(LocalNetwork):
                     break
                 data += chunk
             c.close()
-        self.assertEqual(data.count(b"HTTP/1.1"), 2)
-        self.assertEqual(data.count(b"Connection: close"), 2)
+        self.assertEqual(data.count(b"HTTP/1.1"), 1, "interim answers are not passed on")
+        self.assertNotIn(b"100 Continue", data)
+        self.assertEqual(data.count(b"Connection: close"), 1)
         self.assertNotIn(b"keep-alive", data)
         self.assertTrue(data.endswith(b"\r\n\r\nok"))
 

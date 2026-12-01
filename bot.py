@@ -1407,6 +1407,9 @@ async def _run_ffmpeg(cmd: list[str], timeout: float = FFMPEG_TIMEOUT):
     except (asyncio.TimeoutError, SlotBusy):
         logger.warning(f"ffmpeg timed out or no slot free: {' '.join(cmd[:6])}...")
         return 124, b"", b"ffmpeg timed out"
+    except OSError as e:
+        logger.error(f"Could not start ffmpeg: {e}")
+        return 127, b"", b"ffmpeg could not be started"
 
 
 def _atomic_write(path: str, text: str) -> None:

@@ -295,6 +295,17 @@ class TestFfmpegGuard(unittest.TestCase):
             rc, argv, _ = self._run("-i", local, "o.mp4")
             self.assertEqual((rc, argv), (0, ["-i", local, "o.mp4"]), local)
 
+    def test_file_urls_follow_tmpdir(self):
+        fake = tempfile.mkdtemp(prefix="ffreal_")
+        self.addCleanup(shutil.rmtree, fake, ignore_errors=True)
+        real = os.path.join(fake, "ffmpeg")
+        with open(real, "w") as f:
+            f.write('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+        os.chmod(real, 0o755)
+        env = {"PATH": os.environ["PATH"], "FFMPEG_REAL": real, "TMPDIR": "/var/work"}
+        ok = subprocess.run([os.path.join(ROOT, "ytguard", "ffmpeg"), "-i", "file:/var/work/x.mp4", "o"], capture_output=True, text=True, env=env)
+        self.assertEqual(ok.returncode, 0)
+
     def test_file_urls_outside_the_download_directories_are_refused(self):
         for bad in ("file:///etc/passwd", "file:/etc/passwd", "file:/root/.ssh/id_rsa", "file:../../etc/passwd", "file:/tmp/../etc/passwd"):
             rc, argv, err = self._run("-i", bad, "o.mp4")
