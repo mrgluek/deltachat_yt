@@ -2,6 +2,52 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.13.0] - 2026-12-01
+
+Fixes all 15 findings of the 2026-11-30 security and load audit of v1.12.2 (H1-H3, M1-M8, L1-L4).
+
+### Security
+- **SSRF closed (H2)**: A user could make the bot fetch an internal address and send the answer back (thumbnail redirects, cover art, and `yt-dlp`'s own later requests); on the production host the Docker gateway answers on several ports. Now every connection the bot itself makes for a user-chosen URL (thumbnails, cover art, Yandex preview, comment lookups) is resolved once, every address checked, and the connection made to the checked address, so redirects and DNS rebinding cannot swap it; a name that does not resolve is refused. `yt-dlp`, its `ffmpeg` and `deno` are pointed at a filtering proxy inside the bot (`netsafe.py`, modelled on the one in deltachat_webpreview 2.33.0) that applies the same rules to every request they make, redirects and media segments included, and chains to the configured `PROXY`/`RU_PROXY`/`YANDEX_PROXY`/`BACKUP_PROXY` (`http://` or `socks5://`). Blocked: private, loopback, link-local, carrier-grade NAT (100.64.0.0/10), Docker and other non-global ranges, IPv4-mapped and NAT64 forms, the privileged ports other than 80 and 443, and whatever is listed in the new `BLOCKED_NETS` setting (put the host's own public IPs there). The proxy serves one request per plain-HTTP connection and marks its answer `Connection: close`, so a client that reuses a connection cannot reach another host through it. `ffmpeg` as started by `yt-dlp` is a wrapper (`ytguard/ffmpeg`) that refuses every network input except `http(s)` (`rtsp://`, `tcp://`, `rtmp://` and the like would open sockets that bypass the proxy). The proxy URL is also set in the tool's environment, which no longer contains the bot's tokens and passwords. Thumbnails and cover art must be small images (1 MB / 2 MB, magic bytes checked). With a proxy configured the name is now resolved by the bot, not by the proxy, and the proxy is told the checked IP.
+- **TLS verification on (M1)**: `--no-check-certificate` is gone from all `yt-dlp` calls, including those that send login cookies through proxies.
+- **Admin by key only (M7)**: without a stored fingerprint nobody is admin (an address can be forged); `/initadmin` refuses a contact whose key is not visible yet; `set_admin.py --email` needs a fingerprint.
+- **No internal text in chats (L3)**: users get fixed messages; yt-dlp errors and exceptions stay in the log.
+- **Cookies (M6)**: `cookies.txt` is sanitized under a lock, only when it changed, through a unique temporary file; `yt-dlp` gets a per-run copy and never writes the original; refreshed cookies are written back atomically only if the original did not change meanwhile, the result is complete, and only for domains that were already in the file.
+- **No process-wide proxy switching (M8)**: the Yandex proxy is given to the Yandex client object; `HTTP_PROXY` in `os.environ` is never touched, so it cannot stick for the whole process.
+- **Container (L1)**: the bot runs as uid 10001 (`BOT_UID`) with all capabilities dropped, `no-new-privileges` and `pids_limit: 512`; `.env` is no longer copied into the image; Deno is installed from a pinned release with a SHA-256 check; `yt-dlp` is pinned (`2026.11.23`). **Deploy: the account directory mount moves to `/home/bot/.config/ytbot` and the entrypoint does a one-time `chown` of `./data`; see the README ("Container user and permissions").**
+
+### Fixed
+- **Downloads no longer hang after the 6th overlapping one (H1)**: the shared `asyncio.Semaphore` is replaced by `threading.BoundedSemaphore` slots. Before, the 6th waiting download hung forever and every later one failed with "bound to a different event loop" until a restart.
+- **Timed-out `yt-dlp` is killed with its children (H3, M3)**: processes run in their own process group and the group is killed on timeout, cancellation and after exit, so `ffmpeg` and `deno` do not survive. Local `ffmpeg` runs have a 300 s timeout and a 4-slot limit, and a timed-out or failed run no longer leaves a partial file that is used as the result.
+- **Size caps (M2)**: audio gets `--max-filesize` (150 MB; 300 MB and at most 4 hours for the base track of a section); every download directory is watched and the process group is killed when it passes its cap (200 MB video and sections, 300/450 MB audio), which also covers servers that never announce a size; the 2 GB cache limit is enforced after every download, not hourly. Video sections cannot use `--max-filesize` (it compares the size of the whole video), so they rely on the directory cap and the timeout.
+- **Bounded reads (M4)**: the comment scraper fetches only exact YouTube hosts (it used to accept any URL containing the text `youtube.com`), reads at most 4 MB per request with a total deadline, and goes through `PROXY`; the Yandex preview and the service status checks have byte caps too.
+- **Comment lookups once per video (M5)**: the tracklist lookup in YouTube comments (up to 7 requests) runs only when link info is shown, once per video; the result, including "nothing found" (but not a failed request), is stored in `info_cache` and reused by downloads and sends.
+- **Small state (L4)**: greeted contacts live in their own pruned table (old `greeted_<id>` rows are migrated away), the "already sent" notice map is pruned by age, leftover `/tmp/ytbot_*` and `/tmp/ytms_*` from a crash are removed at start, and the welcome text is posted only where the chat is known to be a 1:1 chat (it used to be posted into groups when the chat object had no `type`).
+- A per-video download lock was never released from the registry when a download raised.
+- Settings `DISPLAY_NAME`, `STATUS_TEXT`, `SUBSONIC_*`, `MUSIC_DIR` and `DENO_PATH` were read by the code but not passed by `docker-compose.yml`; they are now (a test compares the two lists).
+
+### Changed
+- **Link auto-info is rate limited (H3)**: 5 per user and 10 per chat per minute, at most 12 link-preview threads, and the same link shown again in the same chat within 10 minutes goes out without thumbnail. Link-info runs share the 5 `yt-dlp` slots with downloads (`MAX_CONCURRENT_YTDLP`), wait at most 20 s for a slot and stop trying more cookie/proxy configurations after 75 s. A download that finds the bot busy says so instead of retrying every cookie/proxy configuration.
+- **`/stats` and `/help` (L2)**: in a group, "is there another bot here" is asked once per hour per chat and looks at no more than 200 members; the admin's YouTube, Yandex and Navidrome checks are cached for 5 minutes and run off the event thread.
+
+### Load: what runs how often (generated workload, `tests/load_measure.py`, fake `yt-dlp`, v1.12.2 -> 1.13.0)
+
+Production size for reference: the bot is in a few dozen chats; link messages arrive per message, `/yt` and `/ytm` at most once per user per minute.
+
+| Workload | v1.12.2 | 1.13.0 |
+| --- | --- | --- |
+| 1 user, 100 link messages: `yt-dlp` processes / peak at once / thumbnail fetches / comment lookups / replies | 100 / 73 / 100 / 100 / 100 | 5 / 5 / 5 / 5 / 5 |
+| 40 users, 100 link messages in one group: `yt-dlp` / thumbnails / replies | 100 / 100 / 100 | 10 / 10 / 10 |
+| 100 users in 100 chats, 1 link each: `yt-dlp` / peak at once | 100 / 100 | 12 / 5 |
+| 50 users paste the same link in one group: `yt-dlp` / thumbnail fetches | 50 / 50 | 10 / 1 |
+| 20 `/stats` in a 300-member group: `get_contact` RPCs | 6,000 | 200 (one scan per hour per group, at most 200 members) |
+| 10 admin `/stats`: YouTube + Yandex + Navidrome network checks | 30 | 3 |
+| One `yt-dlp` that times out with a child process: time to return / processes left | 30 s / 2 | 1 s (timeout set to 1 s for the test) / 0 |
+| 100 link messages: CPU of the bot process | 0.37 s | 0.03 s |
+| 256 MB through the filtering proxy (loopback): CPU / wall | - | 0.12 s / 0.08 s (direct read: 0.06 s / 0.04 s) |
+| Container: processes and threads with 5 real `yt-dlp` runs (video, audio, section, with `ffmpeg` and `deno`) at once | not measured | peak 59 (`pids_limit` 512) |
+
+Per event now: a link message costs at most one thread, up to 4 `yt-dlp` runs (one per cookie/proxy configuration, 30 s each, only while a slot is free), at most one thumbnail fetch of at most 1 MB, and one comment lookup per video per day; a download costs one `yt-dlp` slot, one directory-size check per second, one cookie-file copy per run, and one cache listing after the file is stored. No database connection, RPC or network call was added inside a loop.
+
 ## [1.12.2] - 2026-11-23
 
 ### Fixed
