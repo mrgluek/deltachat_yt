@@ -200,7 +200,7 @@ class TestH2Ssrf(Base):
 
     def test_docker_gateway_is_refused_for_thumbnails_and_cover_art(self):
         with patch.object(bot, "is_safe_url", return_value=True), patch("socket.getaddrinfo", side_effect=OSError("must not resolve")):
-            self.assertIsNone(bot._download_thumbnail("http://172.20.0.1:8061/x.jpg", "gw"))
+            self.assertIsNone(bot._download_thumbnail("http://172.20.0.1:8080/x.jpg", "gw"))
 
     def test_is_safe_url_fails_closed_on_dns_errors(self):  # NEW-ONLY behaviour (the old code let failures pass)
         if hasattr(bot, "netsafe"):
@@ -209,7 +209,7 @@ class TestH2Ssrf(Base):
             self.assertFalse(bot.is_safe_url("https://does-not-resolve.example.org/w/abc"))
 
     def test_is_safe_url_blocks_docker_and_cgnat_ranges(self):
-        for u in ("http://172.20.0.1:8061/x", "http://100.64.0.5/x", "http://[::ffff:172.20.0.1]/x", "http://[fd00::1]/x"):
+        for u in ("http://172.20.0.1:8080/x", "http://100.64.0.5/x", "http://[::ffff:172.20.0.1]/x", "http://[fd00::1]/x"):
             self.assertFalse(bot.is_safe_url(u), u)
 
     @unittest.skipUnless(NEW, "NEW-ONLY")

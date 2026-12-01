@@ -273,7 +273,7 @@ class Fetch(LocalNetwork):
             netsafe.fetch(self.url("/redirect-to-file"), max_bytes=1000)
 
     def test_literal_private_addresses_are_blocked_without_a_request(self):
-        for u in ("http://127.0.0.1/x", "http://172.20.0.1:8061/x", "http://[::1]/x", "http://[::ffff:10.0.0.1]/x",
+        for u in ("http://127.0.0.1/x", "http://172.20.0.1:8080/x", "http://[::1]/x", "http://[::ffff:10.0.0.1]/x",
                   "http://169.254.169.254/latest/meta-data/"):
             with self.assertRaises(urllib.error.URLError):
                 netsafe.fetch(u, max_bytes=1000)
@@ -327,7 +327,7 @@ class ProxyTests(LocalNetwork):
 
     def test_blocked_destinations_get_403_and_no_connection(self):
         with netsafe.SafeProxy() as proxy:
-            for u in (f"http://blocked.example.org:{self.port}/x", "http://10.0.0.1:1/x", "http://172.20.0.1:8061/x",
+            for u in (f"http://blocked.example.org:{self.port}/x", "http://10.0.0.1:1/x", "http://172.20.0.1:8080/x",
                       "http://169.254.169.254/x"):
                 with self.assertRaises(urllib.error.HTTPError) as cm:
                     self._get_via(proxy.url, u)
@@ -338,7 +338,7 @@ class ProxyTests(LocalNetwork):
     def test_connect_to_a_blocked_destination_is_refused(self):
         with netsafe.SafeProxy() as proxy:
             s = socket.create_connection(("127.0.0.1", proxy.server_address[1]), timeout=5)
-            s.sendall(b"CONNECT 172.20.0.1:8061 HTTP/1.1\r\nHost: 172.20.0.1:8061\r\n\r\n")
+            s.sendall(b"CONNECT 172.20.0.1:8080 HTTP/1.1\r\nHost: 172.20.0.1:8080\r\n\r\n")
             self.assertIn(b"403", s.recv(100))
             s.close()
 
