@@ -28,6 +28,12 @@ def main():
         return
 
     if args.email:
+        # The admin is recognised by key fingerprint only; an address alone would make nobody admin.
+        has_fp = bool(args.fingerprint and args.fingerprint.strip()) or bool(database.get_admin_fingerprint())
+        if not has_fp:
+            print("❌ --email needs a fingerprint: the bot recognises the admin by key, not by address.\n"
+                  "   Use --fingerprint <40 hex characters> (or send /initadmin to the bot in a private chat).")
+            sys.exit(2)
         database.set_config("admin_dc_email", args.email)
         print(f"✅ Admin email set to: {args.email}")
 

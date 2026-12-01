@@ -14,7 +14,9 @@ import urllib.request
 import urllib.parse
 import hashlib
 import ipaddress
+import glob
 import secrets
+import signal
 import socket
 
 from deltachat2 import events, MsgData
@@ -22,12 +24,13 @@ from deltabot_cli import BotCli
 
 import database
 import dc_fingerprint
+import netsafe
 import transports_view
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("yt_bot")
 
-VERSION = "1.12.2"
+VERSION = "1.13.0"
 # Attachments over 64 KB are not downloaded automatically. Not 1 byte: the core then also defers
 # every plain text message (commands, links) to a one-by-one "download later", which delays replies.
 DOWNLOAD_LIMIT = 65536
@@ -46,8 +49,6 @@ _user_rate_limits: dict[int, float] = {}
 _user_rate_limits_lock = threading.Lock()
 RATE_LIMIT_SECONDS = 60
 
-# Anti-spam: {chat_id: {video_id_type: timestamp}}
-_chat_anti_spam: dict[int, dict[str, float]] = collections.defaultdict(dict)
 ANTI_SPAM_SECONDS = 600  # 10 minutes
 
 # Cache settings
@@ -58,8 +59,42 @@ CACHE_MAX_AGE = 86400  # 24 hours
 THUMB_CACHE_DIR = os.path.join("data", "thumbnails")
 os.makedirs(THUMB_CACHE_DIR, exist_ok=True)
 
-# Semaphore for yt-dlp concurrency
-_download_semaphore = asyncio.Semaphore(5)
+# One limit for every yt-dlp run (downloads and info fetches) and one for local ffmpeg runs. Each
+# download runs on its own thread with its own event loop, so these must be threading primitives:
+# an asyncio.Semaphore binds to the first loop that has to wait on it and then breaks every other
+# thread (audit finding H1).
+try:
+    MAX_CONCURRENT_YTDLP = max(1, int(os.getenv("MAX_CONCURRENT_YTDLP") or 5))
+except ValueError:
+    MAX_CONCURRENT_YTDLP = 5
+MAX_CONCURRENT_FFMPEG = 4
+_ytdlp_slots = threading.BoundedSemaphore(MAX_CONCURRENT_YTDLP)
+_ffmpeg_slots = threading.BoundedSemaphore(MAX_CONCURRENT_FFMPEG)
+_proc_stats_lock = threading.Lock()
+_proc_stats = {"ytdlp_active": 0, "ytdlp_peak": 0, "ytdlp_started": 0, "ffmpeg_started": 0, "killed_groups": 0}
+
+# Timeouts and size caps for subprocesses (findings H3, M2, M3)
+YTDLP_DOWNLOAD_TIMEOUT = 300
+YTDLP_INFO_TIMEOUT = 30
+FFMPEG_TIMEOUT = 300
+SLOT_WAIT_DOWNLOAD = 180      # a download that cannot get a yt-dlp slot in 3 min gives up
+SLOT_WAIT_LINK_INFO = 20      # link info is optional: it gives up quickly when the bot is busy
+LINK_INFO_BUDGET = 75         # seconds for all fallback attempts of one link info
+WATCH_INTERVAL = 1.0
+MAX_VIDEO_DIR_BYTES = 200 * 1024 * 1024   # a video run (final file is limited to 50 MB) is killed above this
+MAX_AUDIO_SOURCE_MB = 150                 # yt-dlp --max-filesize for audio (final file is limited to 50 MB)
+MAX_AUDIO_DIR_BYTES = 300 * 1024 * 1024
+MAX_BASE_AUDIO_SECONDS = 4 * 3600         # longest recording a section may be cut from
+MAX_BASE_AUDIO_MB = 300
+MAX_BASE_AUDIO_DIR_BYTES = 450 * 1024 * 1024
+
+# Link auto-info limits (finding H3)
+LINK_INFO_USER_LIMIT = (5, 60)    # at most 5 link infos per user per 60 s
+LINK_INFO_CHAT_LIMIT = (10, 60)   # and 10 per chat per 60 s
+MAX_LINK_INFO_THREADS = 12        # link-info threads alive at once
+LINK_INFO_REPEAT_SECONDS = 600    # the same link in the same chat within this time is shown without thumbnail
+THUMB_MAX_BYTES = 1024 * 1024
+COVER_MAX_BYTES = 2 * 1024 * 1024
 
 # Thread-safe refcounted locks for per-video synchronization
 class RefCountLock:
@@ -91,13 +126,14 @@ def get_download_lock(key: str):
         ref_lock = _download_locks[key]
         ref_lock.refs += 1
         
-    with ref_lock.lock:
-        yield
-        
-    with _global_lock_mgr:
-        ref_lock.refs -= 1
-        if ref_lock.refs == 0:
-            del _download_locks[key]
+    try:
+        with ref_lock.lock:
+            yield
+    finally:
+        with _global_lock_mgr:
+            ref_lock.refs -= 1
+            if ref_lock.refs == 0:
+                del _download_locks[key]
 
 # Max duration in seconds
 MAX_DURATION_VIDEO = 1800  # 30 minutes
@@ -142,46 +178,28 @@ SUPPORTED_URL_RE = re.compile(
 )
 
 def is_safe_url(url: str) -> bool:
-    """Validate that a URL is a safe public HTTP/HTTPS URL and not pointing to local/private/cloud metadata endpoints."""
+    """Early check that a URL is a public http(s) URL: scheme, literal and local-looking hosts, and
+    one DNS lookup whose every address must be public (a failed lookup counts as unsafe).
+
+    This is only the first line of defence and gives a clear message to the user. The real guard is
+    the connection itself: urllib fetches and yt-dlp go through netsafe, which resolves, validates
+    and pins the address of every connection, including redirects and later requests."""
     if not url or not isinstance(url, str):
         return False
     try:
-        from urllib.parse import urlparse
-        parsed = urlparse(url)
+        parsed = urllib.parse.urlparse(url)
         if parsed.scheme.lower() not in ("http", "https"):
             return False
         host = parsed.hostname
         if not host:
             return False
         host = host.lower().strip()
-        if host in ("localhost", "0.0.0.0", "127.0.0.1", "::1", "169.254.169.254", "metadata.google.internal", "instance-data"):
+        if host in ("metadata.google.internal", "instance-data") or netsafe.static_host_blocked(host, block_example=False):
             return False
-        if host.endswith((".local", ".lan", ".home", ".internal", ".localdomain", ".test", ".invalid", ".localhost")):
-            return False
-        try:
-            ip_str = host.strip("[]")
-            ip = ipaddress.ip_address(ip_str)
-            if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
-                ip = ip.ipv4_mapped
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
-                return False
-            return True
-        except ValueError:
-            pass
-        # DNS resolution check (prevent DNS rebinding)
-        try:
-            addr_info = socket.getaddrinfo(host, None)
-            for _, _, _, _, sockaddr in addr_info:
-                ip_str = sockaddr[0]
-                ip_obj = ipaddress.ip_address(ip_str)
-                if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped:
-                    ip_obj = ip_obj.ipv4_mapped
-                if (ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or
-                        ip_obj.is_reserved or ip_obj.is_multicast or ip_obj.is_unspecified):
-                    return False
-        except (socket.gaierror, socket.herror, OSError):
-            pass
+        netsafe.resolve_public(host, parsed.port or (443 if parsed.scheme.lower() == "https" else 80))
         return True
+    except (netsafe.BlockedAddressError, ValueError):
+        return False
     except Exception:
         return False
 
@@ -359,22 +377,106 @@ def _extract_chapters_from_description(desc: str, total_duration: int = 0) -> li
     return result
 
 
+def _http_fetch(url: str, *, max_bytes: int, total_timeout: float = 20.0, headers: dict | None = None,
+                data: bytes | None = None, upstream: str | None = None, strict: bool = True) -> bytes:
+    """Fetch a URL that someone else may have chosen: public addresses only (checked per connection
+    and per redirect), a byte cap and a total deadline. upstream=None goes direct."""
+    return netsafe.fetch(url, max_bytes=max_bytes, total_timeout=total_timeout, headers=headers,
+                         data=data, upstream=upstream, strict=strict)
+
+
+YOUTUBE_HOSTS = frozenset({"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com", "youtu.be"})
+COMMENT_PAGE_MAX_BYTES = 4 * 1024 * 1024
+COMMENT_API_MAX_BYTES = 2 * 1024 * 1024
+COMMENT_LOOKUP_DEADLINE = 40.0  # seconds for the whole lookup (page + up to 6 continuation requests)
+
+
+def _is_youtube_url(url: str) -> bool:
+    """True only when the host is exactly a YouTube host (not a URL that merely contains the text)."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        return parts.scheme.lower() in ("http", "https") and (parts.hostname or "").lower() in YOUTUBE_HOSTS
+    except ValueError:
+        return False
+
+
+_comment_chapters_mem: dict[str, list] = {}
+_comment_chapters_lock = threading.Lock()
+comment_lookups = 0  # network lookups done (used by the tests and the load measurement)
+_comment_lookup_state = threading.local()  # .failed: the last lookup in this thread ended in an error
+
+
+def _comment_cache_key(video_url: str) -> str:
+    return "cc:" + hashlib.md5(video_url.encode()).hexdigest()[:16]
+
+
+def _comment_chapters_cached(video_url: str):
+    """(found, chapters): the stored result of a comment lookup, memory first, then info_cache.
+    A stored empty list means "looked, nothing there"."""
+    key = _comment_cache_key(video_url)
+    with _comment_chapters_lock:
+        if key in _comment_chapters_mem:
+            return True, _comment_chapters_mem[key]
+    try:
+        row = database.get_cached_info(key)
+    except Exception:
+        row = None
+    if row and row[0]:
+        try:
+            chapters = json.loads(row[0])
+            if isinstance(chapters, list):
+                with _comment_chapters_lock:
+                    if len(_comment_chapters_mem) > 500:
+                        _comment_chapters_mem.clear()
+                    _comment_chapters_mem[key] = chapters
+                return True, chapters
+        except ValueError:
+            pass
+    return False, []
+
+
+def _comment_chapters_store(video_url: str, chapters: list):
+    key = _comment_cache_key(video_url)
+    with _comment_chapters_lock:
+        if len(_comment_chapters_mem) > 500:
+            _comment_chapters_mem.clear()
+        _comment_chapters_mem[key] = chapters
+    try:
+        database.set_cached_info(key, json.dumps(chapters), "")
+    except Exception as e:
+        logger.debug(f"Could not store comment chapters: {e}")
+
+
 def _extract_chapters_from_comments(video_url_or_id: str, total_duration: int = 0) -> list[dict]:
-    """Fetch top/pinned/linked YouTube comments and extract tracklist chapters if present."""
+    """Fetch top/pinned/linked YouTube comments and extract tracklist chapters if present.
+
+    Only exact YouTube hosts are fetched, through the guard and the YouTube proxy, with byte caps and
+    one total deadline."""
     if not video_url_or_id:
         return []
     video_url = _make_yt_url(video_url_or_id) if not (video_url_or_id.startswith("http://") or video_url_or_id.startswith("https://")) else video_url_or_id
-    if not ("youtube.com" in video_url or "youtu.be" in video_url):
+    if not _is_youtube_url(video_url):
         return []
 
+    global comment_lookups
+    comment_lookups += 1
+    _comment_lookup_state.failed = False
+    upstream = PROXY or ""
+    started = time.monotonic()
+
+    def left():
+        return max(1.0, COMMENT_LOOKUP_DEADLINE - (time.monotonic() - started))
+
     try:
-        req = urllib.request.Request(video_url, headers={
-            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
-            "Accept-Language": "en-US,en;q=0.9",
-            "Cookie": "SOCS=CAISEwgDEgk1Njk1NzU0MDQaAmVuIAEaBgiAk67UBg"
-        })
-        with urllib.request.urlopen(req, timeout=10) as response:
-            html = response.read().decode("utf-8", errors="replace")
+        try:
+            html = _http_fetch(video_url, max_bytes=COMMENT_PAGE_MAX_BYTES, total_timeout=min(15.0, left()), upstream=upstream, strict=False, headers={
+                "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+                "Accept-Language": "en-US,en;q=0.9",
+                "Cookie": "SOCS=CAISEwgDEgk1Njk1NzU0MDQaAmVuIAEaBgiAk67UBg"
+            }).decode("utf-8", errors="replace")
+        except Exception:
+            _comment_lookup_state.failed = True  # the page could not be read: say nothing about the comments
+            raise
 
         api_key_m = re.search(r"\"INNERTUBE_API_KEY\"\s*:\s*\"([^\"]+)\"", html)
         if not api_key_m:
@@ -383,20 +485,19 @@ def _extract_chapters_from_comments(video_url_or_id: str, total_duration: int = 
         tokens = re.findall(r"\"token\"\s*:\s*\"([^\"]+)\"", html)
 
         for t in tokens[:6]:
+            if time.monotonic() - started > COMMENT_LOOKUP_DEADLINE:
+                break
             post_data = {
                 "context": {"client": {"clientName": "WEB", "clientVersion": "2.20240101.01.00", "hl": "en", "gl": "US"}},
                 "continuation": t
             }
-            next_url = f"https://www.youtube.com/youtubei/v1/next?key={api_key}"
-            req2 = urllib.request.Request(
-                next_url,
-                data=json.dumps(post_data).encode("utf-8"),
-                headers={"Content-Type": "application/json", "Cookie": "SOCS=CAISEwgDEgk1Njk1NzU0MDQaAmVuIAEaBgiAk67UBg"}
-            )
+            next_url = f"https://www.youtube.com/youtubei/v1/next?key={urllib.parse.quote(api_key, safe='')}"
             try:
-                with urllib.request.urlopen(req2, timeout=10) as resp2:
-                    res = resp2.read().decode("utf-8", errors="replace")
-                
+                res = _http_fetch(next_url, max_bytes=COMMENT_API_MAX_BYTES, total_timeout=min(10.0, left()), upstream=upstream, strict=False,
+                                  data=json.dumps(post_data).encode("utf-8"),
+                                  headers={"Content-Type": "application/json", "Cookie": "SOCS=CAISEwgDEgk1Njk1NzU0MDQaAmVuIAEaBgiAk67UBg"}
+                                  ).decode("utf-8", errors="replace")
+
                 if "00:00" in res or "0:00" in res:
                     comment_texts = []
                     for c_match in re.finditer(r"\"content\":\s*\"([^\"]+)\"", res):
@@ -417,8 +518,12 @@ def _extract_chapters_from_comments(video_url_or_id: str, total_duration: int = 
     return []
 
 
-def _get_video_chapters(info: dict | None, video_url: str = None) -> list[dict]:
-    """Extract and normalize list of chapters from yt-dlp info dictionary or YouTube comments."""
+def _get_video_chapters(info: dict | None, video_url: str = None, lookup_comments: bool = False) -> list[dict]:
+    """Extract and normalize list of chapters from yt-dlp info dictionary or YouTube comments.
+
+    The comment lookup is the expensive part (up to 7 requests), so it runs only when the caller
+    allows it (the link-info path, once per video) and its result, including "nothing found", is
+    stored in info_cache. Everywhere else a stored result is reused and nothing is fetched."""
     if not info:
         return []
     raw_chapters = info.get("chapters")
@@ -448,13 +553,20 @@ def _get_video_chapters(info: dict | None, video_url: str = None) -> list[dict]:
     if desc_chapters and len(desc_chapters) >= 2:
         return desc_chapters
 
-    # Try extracting tracklist from pinned/top/linked YouTube comments
+    # Tracklist from pinned/top/linked YouTube comments: stored result first, one lookup per video
     target_url = video_url or info.get("webpage_url") or info.get("original_url") or info.get("id")
     if target_url:
-        comment_chapters = _extract_chapters_from_comments(target_url, total_dur)
-        if comment_chapters and len(comment_chapters) >= 2:
-            info["chapters"] = comment_chapters
-            return comment_chapters
+        full_url = _make_yt_url(target_url) if not str(target_url).startswith(("http://", "https://")) else target_url
+        if _is_youtube_url(full_url):
+            found, comment_chapters = _comment_chapters_cached(full_url)
+            if not found and lookup_comments:
+                _comment_lookup_state.failed = False
+                comment_chapters = _extract_chapters_from_comments(full_url, total_dur)
+                if not getattr(_comment_lookup_state, "failed", False):  # an error is not "no tracklist": try again next time
+                    _comment_chapters_store(full_url, comment_chapters if len(comment_chapters) >= 2 else [])
+            if comment_chapters and len(comment_chapters) >= 2:
+                info["chapters"] = comment_chapters
+                return comment_chapters
 
     return []
 
@@ -580,15 +692,13 @@ def _resolve_yandex_preview(yandex_url: str) -> str | None:
         pass
 
     try:
-        req = urllib.request.Request(
-            yandex_url,
+        html = _http_fetch(
+            yandex_url, max_bytes=3 * 1024 * 1024, total_timeout=20.0, strict=False,
             headers={
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
             }
-        )
-        with urllib.request.urlopen(req, timeout=15) as response:
-            html = response.read().decode('utf-8', errors='replace')
-            
+        ).decode('utf-8', errors='replace')
+
         candidates = []
         # 1. "videoUrl"
         for m in re.findall(r'"videoUrl"\s*:\s*"([^"]+)"', html):
@@ -632,93 +742,75 @@ def _parse_yandex_music_url(url: str) -> tuple[str, str | None] | None:
     return None
 
 
+def _yandex_proxy() -> str | None:
+    return os.getenv("YANDEX_PROXY") or os.getenv("RU_PROXY") or os.getenv("PROXY") or None
+
+
+def _yandex_client(token: str):
+    """Yandex Music client whose own requests use the Yandex proxy. The proxy is handed to this client
+    object only: the process environment is never touched, so concurrent calls cannot leak it into
+    other requests (audit finding M8)."""
+    from yandex_music import Client
+    proxy = _yandex_proxy()
+    if not proxy:
+        return Client(token).init()
+    from yandex_music.utils.request import Request
+    return Client(token, request=Request(proxy_url=proxy)).init()
+
+
 def _fetch_yandex_metadata(track_id: str, token: str) -> dict:
     """Fetch track metadata from Yandex Music API using OAuth token."""
-    from yandex_music import Client
-    yandex_proxy = os.getenv("YANDEX_PROXY") or os.getenv("RU_PROXY") or os.getenv("PROXY")
-    old_http = os.environ.get("HTTP_PROXY")
-    old_https = os.environ.get("HTTPS_PROXY")
-    if yandex_proxy:
-        os.environ["HTTP_PROXY"] = yandex_proxy
-        os.environ["HTTPS_PROXY"] = yandex_proxy
-    try:
-        client = Client(token).init()
-        tracks = client.tracks(track_id)
-        if not tracks:
-            raise ValueError("Track not found on Yandex Music.")
-        track = tracks[0]
-        
-        artists = [a.name for a in track.artists if a.name]
-        artist_str = ", ".join(artists) if artists else "Unknown Artist"
-        
-        albums = [al.title for al in track.albums if al.title]
-        album_str = albums[0] if albums else "Singles"
-        
-        year = None
-        if track.albums and getattr(track.albums[0], 'year', None):
-            year = str(track.albums[0].year)
-            
-        cover_url = None
-        if track.cover_uri:
-            cover_url = "https://" + track.cover_uri.replace("%%", "400x400")
-            
-        lyrics_text = None
-        try:
-            supplement = track.get_supplement()
-            if supplement and supplement.lyrics:
-                lyrics_text = supplement.lyrics.full_lyrics
-        except Exception:
-            pass
+    client = _yandex_client(token)
+    tracks = client.tracks(track_id)
+    if not tracks:
+        raise ValueError("Track not found on Yandex Music.")
+    track = tracks[0]
 
-        return {
-            "id": track_id,
-            "title": track.title,
-            "duration": track.duration_ms / 1000.0 if track.duration_ms else 0.0,
-            "thumbnail": cover_url,
-            "artist": artist_str,
-            "uploader": artist_str,
-            "album": album_str,
-            "year": year,
-            "lyrics": lyrics_text,
-            "ext": "mp3",
-            "extractor": "yandexmusic",
-        }
-    finally:
-        if old_http is not None:
-            os.environ["HTTP_PROXY"] = old_http
-        else:
-            os.environ.pop("HTTP_PROXY", None)
-        if old_https is not None:
-            os.environ["HTTPS_PROXY"] = old_https
-        else:
-            os.environ.pop("HTTPS_PROXY", None)
+    artists = [a.name for a in track.artists if a.name]
+    artist_str = ", ".join(artists) if artists else "Unknown Artist"
+
+    albums = [al.title for al in track.albums if al.title]
+    album_str = albums[0] if albums else "Singles"
+
+    year = None
+    if track.albums and getattr(track.albums[0], 'year', None):
+        year = str(track.albums[0].year)
+
+    cover_url = None
+    if track.cover_uri:
+        cover_url = "https://" + track.cover_uri.replace("%%", "400x400")
+
+    lyrics_text = None
+    try:
+        supplement = track.get_supplement()
+        if supplement and supplement.lyrics:
+            lyrics_text = supplement.lyrics.full_lyrics
+    except Exception:
+        pass
+
+    return {
+        "id": track_id,
+        "title": track.title,
+        "duration": track.duration_ms / 1000.0 if track.duration_ms else 0.0,
+        "thumbnail": cover_url,
+        "artist": artist_str,
+        "uploader": artist_str,
+        "album": album_str,
+        "year": year,
+        "lyrics": lyrics_text,
+        "ext": "mp3",
+        "extractor": "yandexmusic",
+    }
 
 
 def _download_yandex_track(track_id: str, token: str, filepath: str):
     """Download Yandex Music track using OAuth token."""
-    from yandex_music import Client
-    yandex_proxy = os.getenv("YANDEX_PROXY") or os.getenv("RU_PROXY") or os.getenv("PROXY")
-    old_http = os.environ.get("HTTP_PROXY")
-    old_https = os.environ.get("HTTPS_PROXY")
-    if yandex_proxy:
-        os.environ["HTTP_PROXY"] = yandex_proxy
-        os.environ["HTTPS_PROXY"] = yandex_proxy
-    try:
-        client = Client(token).init()
-        tracks = client.tracks(track_id)
-        if not tracks:
-            raise ValueError("Track not found on Yandex Music.")
-        track = tracks[0]
-        track.download(filepath)
-    finally:
-        if old_http is not None:
-            os.environ["HTTP_PROXY"] = old_http
-        else:
-            os.environ.pop("HTTP_PROXY", None)
-        if old_https is not None:
-            os.environ["HTTPS_PROXY"] = old_https
-        else:
-            os.environ.pop("HTTPS_PROXY", None)
+    client = _yandex_client(token)
+    tracks = client.tracks(track_id)
+    if not tracks:
+        raise ValueError("Track not found on Yandex Music.")
+    track = tracks[0]
+    track.download(filepath)
 
 
 def _make_yt_url(video_id: str) -> str:
@@ -885,8 +977,16 @@ def _get_contact_fingerprint(bot, accid, contact_id, contact=None):
     return dc_fingerprint.get_contact_fingerprint(bot.rpc, accid, contact_id)
 
 
+_admin_without_fp_warned = False
+
+
 def _is_dc_admin(bot, accid, contact_id):
-    """Check if the given contact is the bot administrator (by email or fingerprint)."""
+    """Check if the given contact is the bot administrator: by the stored key fingerprint only.
+
+    An address is not an identity (a mail with a forged From passes for an address-only contact), so
+    without a stored fingerprint nobody is admin (finding M7). Set it with /initadmin or
+    `set_admin.py --fingerprint`."""
+    global _admin_without_fp_warned
     try:
         contact = None
         try:
@@ -912,15 +1012,14 @@ def _is_dc_admin(bot, accid, contact_id):
             
             # If fingerprint is set but didn't match (or couldn't be retrieved), 
             # we REJECT even if email matches (security hardening)
-            logger.warning(f"Admin check: Fingerprint mismatch or missing for {contact_id}")
+            logger.debug(f"Admin check: Fingerprint mismatch or missing for {contact_id}")
             return False
         
-        # 2. Check email (legacy or initial setup before /initadmin)
-        sender_email = contact.address
-        admin_email = database.get_config("admin_dc_email")
-        if admin_email and sender_email and admin_email.lower().strip() == sender_email.lower().strip():
-            return True
-            
+        if not _admin_without_fp_warned and database.get_config("admin_dc_email"):
+            _admin_without_fp_warned = True
+            logger.warning("An admin address is stored but no admin fingerprint: nobody is admin until a "
+                           "fingerprint is set (python3 set_admin.py --fingerprint <40 hex>).")
+
     except Exception as e:
         logger.error(f"Critical error in admin check: {e}")
     return False
@@ -1059,6 +1158,9 @@ def _is_bot_blocked(bot, accid, msg) -> bool:
         
     return True  # Blocked
 
+# deno runs yt-dlp's JavaScript challenges; the Dockerfile installs it into /usr/local/bin
+DENO_PATH = os.getenv("DENO_PATH") or shutil.which("deno") or "/usr/local/bin/deno"
+
 # Proxy settings
 PROXY = os.getenv("PROXY")
 YANDEX_PROXY = os.getenv("YANDEX_PROXY")
@@ -1168,7 +1270,315 @@ def _clean_ffmpeg_error(stderr_bytes_or_str: bytes | str) -> str:
         return " | ".join(meaningful[-2:])
     return text[-120:].strip() if text else "Unknown ffmpeg error"
 
-async def _fetch_video_info(video_id: str, use_cookies: bool = True, custom_proxy: str = None, player_client: str = None) -> tuple[dict | None, str | None]:
+# ── Subprocess, cookie and error helpers ──
+
+COOKIES_PATH = os.path.join("data", "cookies.txt")
+# The ffmpeg that yt-dlp starts: a wrapper that refuses non-http network inputs (see ytguard/ffmpeg).
+# Present in the container image (the Dockerfile links ffprobe next to it); not used on a dev machine.
+FFMPEG_GUARD_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "ytguard")
+_cookie_lock = threading.Lock()
+_cookie_sig: dict[str, tuple[int, int]] = {}  # path -> (mtime_ns, size) of the file as we last left it
+
+
+class SlotBusy(Exception):
+    """No yt-dlp / ffmpeg slot became free in time."""
+
+
+class DirTooLarge(Exception):
+    """The watched directory grew over its cap and the process group was killed."""
+
+
+@contextlib.asynccontextmanager
+async def _slot(sem: threading.BoundedSemaphore, wait: float | None):
+    """Take a slot of a threading semaphore. The blocking wait is fine here: every download or
+    link-info thread runs exactly one coroutine on its own event loop. A threading semaphore works
+    across those loops, unlike asyncio.Semaphore (finding H1)."""
+    if not sem.acquire(True, wait):
+        raise SlotBusy()
+    try:
+        yield
+    finally:
+        sem.release()
+
+
+def _kill_group(proc) -> None:
+    """SIGKILL the whole process group of a child started with start_new_session=True (yt-dlp with
+    its ffmpeg and deno children), not just the parent."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+        with _proc_stats_lock:
+            _proc_stats["killed_groups"] += 1
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+def _dir_size(path: str) -> int:
+    total = 0
+    stack = [path]
+    while stack:
+        try:
+            with os.scandir(stack.pop()) as it:
+                for e in it:
+                    try:
+                        if e.is_dir(follow_symlinks=False):
+                            stack.append(e.path)
+                        elif e.is_file(follow_symlinks=False):
+                            total += e.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+    return total
+
+
+_ENV_KEEP = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "SSL_CERT_FILE", "SSL_CERT_DIR",
+             "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "TZ")
+
+
+def _tool_env(proxy_url: str | None = None) -> dict:
+    """Environment for yt-dlp and ffmpeg: no bot secrets (tokens, passwords), and every proxy variable
+    pointing at the local filtering proxy so that child tools cannot go around it."""
+    env = {k: v for k, v in os.environ.items() if k in _ENV_KEEP or k.startswith("DENO_")}
+    if proxy_url:
+        for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+            env[k] = proxy_url
+        env["NO_PROXY"] = env["no_proxy"] = ""
+    return env
+
+
+async def _run_tool(cmd: list[str], timeout: float, *, env: dict | None = None,
+                    watch_dir: str | None = None, max_dir_bytes: int | None = None):
+    """Run a command in its own process group. Returns (returncode, stdout, stderr).
+
+    On timeout (or cancellation) the whole group is killed, so ffmpeg and deno children do not
+    outlive their yt-dlp (finding M3); the group is also swept after a normal exit. With watch_dir
+    the directory size is checked every WATCH_INTERVAL seconds and the group is killed above
+    max_dir_bytes, which caps downloads whose size the server never announces (finding M2).
+    Raises asyncio.TimeoutError or DirTooLarge."""
+    proc = await asyncio.create_subprocess_exec(
+        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        start_new_session=True, env=env,
+    )
+    state = {"oversize": False}
+    watcher = None
+    if watch_dir and max_dir_bytes:
+        baseline = _dir_size(watch_dir)  # files left by an earlier attempt in the same directory do not count
+
+        async def _watch():
+            while True:
+                await asyncio.sleep(WATCH_INTERVAL)
+                if _dir_size(watch_dir) - baseline > max_dir_bytes:
+                    state["oversize"] = True
+                    _kill_group(proc)
+                    return
+        watcher = asyncio.ensure_future(_watch())
+    try:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except BaseException:
+        _kill_group(proc)
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=5)
+        except Exception:
+            pass
+        raise
+    finally:
+        if watcher:
+            watcher.cancel()
+        _kill_group(proc)  # sweep children that outlived their parent
+    if state["oversize"]:
+        raise DirTooLarge()
+    return proc.returncode, stdout, stderr
+
+
+async def _run_ffmpeg(cmd: list[str], timeout: float = FFMPEG_TIMEOUT):
+    """Local ffmpeg run with a timeout, a slot and group kill. Returns (returncode, stdout, stderr);
+    124 and a note in stderr when it timed out or no slot came free."""
+    with _proc_stats_lock:
+        _proc_stats["ffmpeg_started"] += 1
+    try:
+        async with _slot(_ffmpeg_slots, timeout):
+            return await _run_tool(cmd, timeout, env=_tool_env())
+    except (asyncio.TimeoutError, SlotBusy):
+        logger.warning(f"ffmpeg timed out or no slot free: {' '.join(cmd[:6])}...")
+        return 124, b"", b"ffmpeg timed out"
+
+
+def _atomic_write(path: str, text: str) -> None:
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), prefix=".cookies-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _cookie_lines_ok(text: str, minimum: int = 1) -> bool:
+    n = 0
+    for line in text.splitlines():
+        st = line.strip()
+        if not st or (st.startswith("#") and not st.startswith("#HttpOnly_")):
+            continue
+        if len(line.rstrip("\r\n").split("\t")) < 7:
+            return False
+        n += 1
+    return n >= minimum
+
+
+def _cookie_line_domain(line: str):
+    """Domain of a cookie line (without leading dot), or None for comments and blank lines."""
+    st = line.strip()
+    if st.startswith("#HttpOnly_"):
+        st = st[len("#HttpOnly_"):]
+    elif not st or st.startswith("#"):
+        return None
+    return st.split("\t", 1)[0].lstrip(".").lower()
+
+
+def _cookie_domains(text: str) -> set:
+    return {d for d in (_cookie_line_domain(l) for l in text.splitlines()) if d}
+
+
+class _CookieCopy:
+    """A per-run copy of data/cookies.txt for yt-dlp, so yt-dlp never writes the original (finding M6).
+
+    commit() writes yt-dlp's refreshed cookies back, atomically and under the lock, but only when the
+    original has not changed since the copy was made and the result is a complete cookie file."""
+
+    def __init__(self, use_cookies: bool, source: str | None = None):
+        self.source = source or COOKIES_PATH
+        self.use = use_cookies
+        self.path: str | None = None
+        self._orig = ""
+        self._sig = None
+
+    def __enter__(self):
+        if not self.use or not os.path.exists(self.source):
+            return self
+        with _cookie_lock:
+            _sanitize_cookies_locked(self.source)
+            st = os.stat(self.source)
+            self._sig = (st.st_mtime_ns, st.st_size)
+            with open(self.source, "r", encoding="utf-8", errors="replace") as f:
+                self._orig = f.read()
+        fd, self.path = tempfile.mkstemp(prefix="ytbot_ck_", suffix=".txt")
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(self._orig)
+        return self
+
+    def commit(self) -> bool:
+        if not self.path:
+            return False
+        try:
+            with open(self.path, "r", encoding="utf-8", errors="replace") as f:
+                new = f.read()
+            if new == self._orig:
+                return False
+            known = _cookie_domains(self._orig)
+            kept = []
+            for line in new.splitlines(keepends=True):
+                dom = _cookie_line_domain(line)
+                if dom is not None and dom not in known:
+                    continue  # a cookie some site set during the run: not stored, so the file cannot be grown from outside
+                kept.append(line if line.endswith("\n") else line + "\n")
+            new = "".join(kept)
+            if new == self._orig:
+                return False
+            if not _cookie_lines_ok(new, minimum=max(1, sum(1 for l in self._orig.splitlines() if l.strip() and not l.startswith("#")) // 2)):
+                return False
+            with _cookie_lock:
+                st = os.stat(self.source)
+                if (st.st_mtime_ns, st.st_size) != self._sig:
+                    return False  # replaced meanwhile (owner upload or another run): keep that one
+                _atomic_write(self.source, new)
+                st = os.stat(self.source)
+                _cookie_sig[self.source] = (st.st_mtime_ns, st.st_size)
+            return True
+        except Exception as e:
+            logger.debug(f"Could not store refreshed cookies: {e}")
+            return False
+
+    def __exit__(self, *exc):
+        if self.path:
+            try:
+                os.unlink(self.path)
+            except OSError:
+                pass
+        return False
+
+
+async def _run_ytdlp(cmd: list[str], url: str, *, active_proxy: str | None, use_cookies: bool, timeout: float,
+                     watch_dir: str | None = None, max_dir_bytes: int | None = None,
+                     slot_wait: float | None = SLOT_WAIT_DOWNLOAD):
+    """Run yt-dlp for a URL: under the global slot, in its own process group, with every request
+    going through the local filtering proxy (and from there to the configured upstream proxy, if
+    any), with a per-run cookie copy. Returns (returncode, stdout, stderr).
+    Raises SlotBusy, DirTooLarge, asyncio.TimeoutError."""
+    try:
+        proxy_url = netsafe.local_proxy_url(active_proxy)
+    except ValueError as e:
+        logger.error(f"Unusable proxy setting, refusing to connect directly: {e}")
+        raise RuntimeError("proxy configuration error") from e
+    async with _slot(_ytdlp_slots, slot_wait):
+        with _proc_stats_lock:
+            _proc_stats["ytdlp_active"] += 1
+            _proc_stats["ytdlp_started"] += 1
+            _proc_stats["ytdlp_peak"] = max(_proc_stats["ytdlp_peak"], _proc_stats["ytdlp_active"])
+        try:
+            with _CookieCopy(use_cookies) as ck:
+                full = list(cmd) + ["--proxy", proxy_url]
+                if os.path.exists(os.path.join(FFMPEG_GUARD_DIR, "ffprobe")):
+                    full += ["--ffmpeg-location", FFMPEG_GUARD_DIR]
+                if ck.path:
+                    full += ["--cookies", ck.path]
+                full.append(url)
+                result = await _run_tool(full, timeout, env=_tool_env(proxy_url),
+                                         watch_dir=watch_dir, max_dir_bytes=max_dir_bytes)
+                ck.commit()
+                return result
+        finally:
+            with _proc_stats_lock:
+                _proc_stats["ytdlp_active"] -= 1
+
+
+# Errors shown to users are fixed texts; the raw yt-dlp / exception text stays in the log (finding L3).
+_PUBLIC_ERRORS = (
+    (("private video",), "Private video."),
+    (("video unavailable", "this video is not available", "video is not available", "has been removed",
+      "account associated with this video has been terminated"), "This video is not available."),
+    (("sign in to confirm", "confirm you're not a bot", "confirm you’re not a bot", "sign in to confirm your age"),
+     "YouTube asks to sign in (bot or age check). Try again later."),
+    (("unsupported url",), "This link is not supported."),
+    (("live event will begin", "premieres in", "this live event"), "This live stream or premiere is not available yet."),
+    (("members-only", "join this channel"), "This video is for channel members only."),
+    (("copyright",), "This video is blocked for copyright reasons."),
+)
+GENERIC_ERROR = "Download failed. Details are in the bot's log."
+BUSY_PREFIX = "The bot is busy"
+
+
+def _public_error(err) -> str:
+    """User-safe text for a yt-dlp error or exception: a known fixed message, or a generic one.
+    Never the raw text (proxy hosts, file paths and tracebacks must not reach chats)."""
+    text = str(err or "")
+    if not text:
+        return GENERIC_ERROR
+    cleaned = _clean_error(text)
+    if cleaned != text:
+        return cleaned
+    low = text.lower()
+    for needles, message in _PUBLIC_ERRORS:
+        if any(n in low for n in needles):
+            return message
+    return GENERIC_ERROR
+
+
+async def _fetch_video_info(video_id: str, use_cookies: bool = True, custom_proxy: str = None, player_client: str = None,
+                            slot_wait: float | None = SLOT_WAIT_DOWNLOAD) -> tuple[dict | None, str | None]:
     """Fetch video metadata without downloading. Returns (info, error_msg)."""
     url = _make_yt_url(video_id)
     if "music.yandex." in url:
@@ -1185,51 +1595,42 @@ async def _fetch_video_info(video_id: str, use_cookies: bool = True, custom_prox
             return info, None
         except Exception as e:
             logger.error(f"Yandex Music native info fetch failed: {e}")
-            return None, f"Yandex Music error: {e}"
+            return None, "Yandex Music error: could not read the track (details are in the bot's log)."
 
     cmd = [
         "yt-dlp", "--no-playlist", "--dump-json", "--no-warnings",
-        "--no-check-certificate", "--geo-bypass",
-        "--js-runtimes", "deno:/root/.deno/bin/deno",
+        "--geo-bypass",
+        "--js-runtimes", f"deno:{DENO_PATH}",
         "--no-cache-dir",
         "--no-config",
         "--add-header", "Accept-Language: en-US,en;q=0.9",
     ]
     if player_client:
         cmd.extend(["--extractor-args", f"youtube:player_client={player_client}"])
-    
+
     active_proxy = _get_active_proxy(url, custom_proxy)
-    if active_proxy:
-        cmd.extend(["--proxy", active_proxy])
-        
-    cookies_path = os.path.join("data", "cookies.txt")
-    if use_cookies and os.path.exists(cookies_path):
-        _sanitize_cookies_file(cookies_path)
-        cmd.extend(["--cookies", cookies_path])
-        
-    cmd.append(url)
-    
+
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-        )
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=30)
-        if proc.returncode == 0 and stdout:
+        returncode, stdout, stderr = await _run_ytdlp(
+            cmd, url, active_proxy=active_proxy, use_cookies=use_cookies,
+            timeout=YTDLP_INFO_TIMEOUT, slot_wait=slot_wait)
+        if returncode == 0 and stdout:
             return json.loads(stdout), None
-        
+
         err = stderr.decode(errors='replace').strip()
-        cleaned_err = _clean_error(err)
         if not player_client and ("403" in err or "Forbidden" in err):
             logger.info(f"Received 403 Forbidden for info fetch on {video_id}. Retrying with mobile player_client...")
-            return await _fetch_video_info(video_id, use_cookies=use_cookies, custom_proxy=custom_proxy, player_client="android,ios,web")
+            return await _fetch_video_info(video_id, use_cookies=use_cookies, custom_proxy=custom_proxy, player_client="android,ios,web", slot_wait=slot_wait)
 
         logger.warning(f"yt-dlp info fetch failed for {video_id}: {err}")
-        return None, cleaned_err[:200]
+        return None, _public_error(err)[:200]
+    except SlotBusy:
+        return None, "The bot is busy right now, please try again in a minute."
     except asyncio.TimeoutError:
         return None, "Timeout (30s)"
     except Exception as e:
         logger.error(f"Failed to fetch info for {video_id}: {e}")
-        return None, str(e)
+        return None, _public_error(e)
 
 
 def _get_fallback_configs(video_id: str = None) -> list[dict]:
@@ -1254,15 +1655,22 @@ def _get_fallback_configs(video_id: str = None) -> list[dict]:
     return configs
 
 
-async def _fetch_video_info_with_fallback(video_id: str) -> tuple[dict | None, str | None, int]:
-    """Fetch video metadata with cookie/proxy fallback attempts. Returns (info, error_msg, successful_config_idx)."""
+async def _fetch_video_info_with_fallback(video_id: str, budget: float | None = None,
+                                          slot_wait: float | None = SLOT_WAIT_DOWNLOAD) -> tuple[dict | None, str | None, int]:
+    """Fetch video metadata with cookie/proxy fallback attempts. Returns (info, error_msg, successful_config_idx).
+
+    budget: stop trying further configurations after this many seconds (link info uses it)."""
     configs = _get_fallback_configs(video_id)
     info = None
     error = None
     successful_idx = 0
-    
+    started = time.monotonic()
+
     for idx, cfg in enumerate(configs):
-        info, error = await _fetch_video_info(video_id, use_cookies=cfg["use_cookies"], custom_proxy=cfg["proxy"])
+        if budget is not None and idx > 0 and time.monotonic() - started > budget:
+            logger.info(f"Info fetch budget of {budget}s used up for {video_id}; not trying more configurations")
+            break
+        info, error = await _fetch_video_info(video_id, use_cookies=cfg["use_cookies"], custom_proxy=cfg["proxy"], slot_wait=slot_wait)
         if info:
             successful_idx = idx
             break
@@ -1271,7 +1679,9 @@ async def _fetch_video_info_with_fallback(video_id: str) -> tuple[dict | None, s
             if error and ("there is no video in this post" in error.lower() or "no video in this post" in error.lower()):
                 logger.info(f"Fast-failing video info fallback search for non-video post: {error}")
                 break
-            
+            if error and error.startswith("The bot is busy"):
+                break
+
     return info, error, successful_idx
 
 
@@ -1305,6 +1715,8 @@ async def _download_video(video_id: str, output_dir: str, max_height: int = 480,
     else:
         s_val = start_time if start_time is not None else 0
         e_val = end_time if end_time is not None else "inf"
+        # --max-filesize would compare the size of the whole video, not of the section, so a section
+        # is capped by the directory watchdog (MAX_VIDEO_DIR_BYTES) and the timeout instead.
         cmd.extend(["--download-sections", f"*{s_val}-{e_val}"])
 
     cmd.extend([
@@ -1312,8 +1724,8 @@ async def _download_video(video_id: str, output_dir: str, max_height: int = 480,
         "--no-abort-on-error",
         "--ignore-errors",
         "--no-warnings",
-        "--no-check-certificate", "--geo-bypass",
-        "--js-runtimes", "deno:/root/.deno/bin/deno",
+        "--geo-bypass",
+        "--js-runtimes", f"deno:{DENO_PATH}",
         "--no-cache-dir",
         "--no-config",
         "--add-header", "Accept-Language: en-US,en;q=0.9",
@@ -1329,24 +1741,13 @@ async def _download_video(video_id: str, output_dir: str, max_height: int = 480,
     
     url = _make_yt_url(video_id)
     active_proxy = _get_active_proxy(url, custom_proxy)
-    if active_proxy:
-        cmd.extend(["--proxy", active_proxy])
-        
-    cookies_path = os.path.join("data", "cookies.txt")
-    if use_cookies and os.path.exists(cookies_path):
-        _sanitize_cookies_file(cookies_path)
-        cmd.extend(["--cookies", cookies_path])
-        
-    cmd.append(url)
-    
-    try:
-        async with _download_semaphore:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-            )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=300)
 
-        if proc.returncode != 0:
+    try:
+        returncode, stdout, stderr = await _run_ytdlp(
+            cmd, url, active_proxy=active_proxy, use_cookies=use_cookies, timeout=YTDLP_DOWNLOAD_TIMEOUT,
+            watch_dir=output_dir, max_dir_bytes=MAX_VIDEO_DIR_BYTES)
+
+        if returncode != 0:
             err = stderr.decode(errors='replace').strip()
             if (start_time is not None or end_time is not None) and ("ffmpeg exited with code" in err.lower() or "403" in err or "forbidden" in err.lower()):
                 clean_base = _get_base_video_id(video_id)
@@ -1376,11 +1777,8 @@ async def _download_video(video_id: str, output_dir: str, max_height: int = 480,
                     trim_cmd.extend(["-c", "copy", sliced_path])
                     
                     logger.info(f"Trimming video section {start_time or 0}-{end_time or 'inf'} locally using ffmpeg: {' '.join(trim_cmd)}")
-                    p_trim = await asyncio.create_subprocess_exec(
-                        *trim_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-                    )
-                    await p_trim.communicate()
-                    if p_trim.returncode == 0 and os.path.exists(sliced_path):
+                    trim_rc, _, _ = await _run_ffmpeg(trim_cmd)
+                    if trim_rc == 0 and os.path.exists(sliced_path):
                         size = os.path.getsize(sliced_path)
                         if size > MAX_FILESIZE_BYTES:
                             os.remove(sliced_path)
@@ -1396,9 +1794,8 @@ async def _download_video(video_id: str, output_dir: str, max_height: int = 480,
             if "max-filesize" in err.lower() or "filesize" in err.lower():
                 return None, None, f"📦 Video exceeds {MAX_FILESIZE_MB} MB size limit"
             
-            cleaned_err = _clean_error(err)
             logger.warning(f"Download failed for {video_id}: {err}")
-            return None, None, f"yt-dlp error: {cleaned_err[:200]}"
+            return None, None, f"yt-dlp error: {_public_error(err)[:200]}"
 
         if not stdout:
             err = stderr.decode(errors='replace').strip()
@@ -1409,8 +1806,7 @@ async def _download_video(video_id: str, output_dir: str, max_height: int = 480,
             if "duration" in err.lower():
                 return None, None, f"⏱ Video is longer than {MAX_DURATION_VIDEO // 60} minutes"
             if err:
-                cleaned_err = _clean_error(err)
-                return None, None, f"yt-dlp error: {cleaned_err[:200]}"
+                return None, None, f"yt-dlp error: {_public_error(err)[:200]}"
             
             return None, None, "⚠️ Video was filtered out (possibly too large or restricted)"
 
@@ -1451,15 +1847,15 @@ async def _download_video(video_id: str, output_dir: str, max_height: int = 480,
         logger.error(f"Video file not found for {video_id}. Expected: {filepath}. Dir contents: {os.listdir(output_dir)}")
         return None, info, "Download completed but file not found"
     except asyncio.TimeoutError:
-        try:
-            proc.kill()
-            await proc.wait()
-        except:
-            pass
         return None, None, "⏱ Download timed out (5 min limit)"
+    except DirTooLarge:
+        logger.warning(f"Video download of {video_id} killed: more than {MAX_VIDEO_DIR_BYTES // (1024 * 1024)} MB on disk")
+        return None, None, f"📦 Video exceeds {MAX_FILESIZE_MB} MB size limit"
+    except SlotBusy:
+        return None, None, "The bot is busy right now, please try again in a minute."
     except Exception as e:
         logger.error(f"Error in _download_video for {video_id}: {e}")
-        return None, None, f"Error: {e}"
+        return None, None, f"Error: {_public_error(e)}"
 
 
 def _extract_clean_lyrics(raw_content: str) -> str:
@@ -1612,9 +2008,9 @@ def _tag_audio_file(filepath: str, info: dict, webpage_url: str = None):
         thumbnail_url = info.get("thumbnail")
         if thumbnail_url and (thumbnail_url.startswith("http://") or thumbnail_url.startswith("https://")):
             try:
-                req = urllib.request.Request(thumbnail_url, headers={'User-Agent': 'DeltaChatYTBot/1.0'})
-                with urllib.request.urlopen(req, timeout=10) as r:
-                    cover_bytes = r.read()
+                data = _http_fetch(thumbnail_url, max_bytes=COVER_MAX_BYTES, total_timeout=15.0,
+                                   headers={'User-Agent': 'DeltaChatYTBot/1.0'})
+                cover_bytes = data if _looks_like_image(data) else None
             except Exception as e:
                 logger.debug(f"Could not download thumbnail for audio tagging from {thumbnail_url}: {e}")
 
@@ -1823,10 +2219,9 @@ async def _download_audio(video_id: str, output_dir: str, duration: int, start_t
                     "-c:a", "libopus",
                     opus_filepath
                 ]
-                proc = await asyncio.create_subprocess_exec(
-                    *transcode_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-                )
-                await proc.communicate()
+                tc_rc, _, _ = await _run_ffmpeg(transcode_cmd)
+                if tc_rc != 0 and os.path.exists(opus_filepath):
+                    os.remove(opus_filepath)  # partial output of a failed or timed-out run: keep the original
                 if os.path.exists(opus_filepath):
                     try:
                         os.remove(filepath)
@@ -1851,10 +2246,9 @@ async def _download_audio(video_id: str, output_dir: str, duration: int, start_t
                     "-c", "copy" if ext != ".opus" else "libopus",
                     trimmed_filepath
                 ])
-                proc = await asyncio.create_subprocess_exec(
-                    *trim_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-                )
-                await proc.communicate()
+                trim_rc, _, _ = await _run_ffmpeg(trim_cmd)
+                if trim_rc != 0 and os.path.exists(trimmed_filepath):
+                    os.remove(trimmed_filepath)
                 if os.path.exists(trimmed_filepath):
                     try:
                         os.remove(filepath)
@@ -1877,7 +2271,7 @@ async def _download_audio(video_id: str, output_dir: str, duration: int, start_t
             return filepath, info, None
         except Exception as e:
             logger.error(f"Yandex Music native download failed: {e}")
-            return None, None, f"Yandex Music error: {e}"
+            return None, None, "Yandex Music error: could not download the track (details are in the bot's log)."
 
     safe_id = _get_cache_id(video_id)
 
@@ -1886,22 +2280,41 @@ async def _download_audio(video_id: str, output_dir: str, duration: int, start_t
         clean_base = _get_base_video_id(video_id)
         cached_base = _find_cached_file(clean_base, "audio")
         base_info = None
+        base_err = None
+        if not cached_base and duration and duration > MAX_BASE_AUDIO_SECONDS:
+            return None, None, f"⏱ This recording is too long to cut sections from (limit {MAX_BASE_AUDIO_SECONDS // 3600} hours)"
         if not cached_base:
             logger.info(f"Base audio not found in cache for {clean_base}. Downloading full audio for slicing...")
-            base_path, base_info, base_err = await _download_audio(
-                clean_base, CACHE_DIR, max(duration, 7200),
-                start_time=None, end_time=None,
-                use_cookies=use_cookies, custom_proxy=custom_proxy,
-                player_client=player_client or "android,ios,web",
-                for_slicing=True
-            )
-            if base_path and os.path.exists(base_path):
-                cached_base = base_path
-                if base_info:
+            # Sections of one recording share one base download. It goes to its own temporary directory
+            # (so the size watchdog sees only this download), then into the cache.
+            with get_download_lock(clean_base + "audio_base"):
+                cached_base = _find_cached_file(clean_base, "audio")
+                if not cached_base:
+                    os.makedirs(CACHE_DIR, exist_ok=True)
+                    base_dir = tempfile.mkdtemp(prefix="ytbot_base_")
                     try:
-                        database.set_cached_info(clean_base, json.dumps(base_info), "")
-                    except:
-                        pass
+                        base_path, base_info, base_err = await _download_audio(
+                            clean_base, base_dir, max(duration, 7200),
+                            start_time=None, end_time=None,
+                            use_cookies=use_cookies, custom_proxy=custom_proxy,
+                            player_client=player_client or "android,ios,web",
+                            for_slicing=True
+                        )
+                        if base_path and os.path.exists(base_path):
+                            base_id = _get_cache_id(clean_base)
+                            cached_base = os.path.join(CACHE_DIR, f"{base_id}{os.path.splitext(base_path)[1].lower()}")
+                            shutil.move(base_path, cached_base)
+                            base_lrc = os.path.join(base_dir, f"{base_id}.lrc")
+                            if os.path.exists(base_lrc):
+                                shutil.move(base_lrc, os.path.join(CACHE_DIR, f"{base_id}.lrc"))
+                            _trim_cache_size()
+                            if base_info:
+                                try:
+                                    database.set_cached_info(clean_base, json.dumps(base_info), "")
+                                except Exception:
+                                    pass
+                    finally:
+                        shutil.rmtree(base_dir, ignore_errors=True)
         
         if cached_base and os.path.exists(cached_base):
             ext = os.path.splitext(cached_base)[1].lower()
@@ -1913,12 +2326,10 @@ async def _download_audio(video_id: str, output_dir: str, duration: int, start_t
             trim_cmd.extend(["-c", "copy", sliced_path])
             
             logger.info(f"Slicing audio for {video_id} locally using ffmpeg: {' '.join(trim_cmd)}")
-            p_trim = await asyncio.create_subprocess_exec(
-                *trim_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-            )
-            _, trim_err = await p_trim.communicate()
+            trim_rc, _, trim_err = await _run_ffmpeg(trim_cmd)
             fb_err = b""
-            if p_trim.returncode != 0 or not os.path.exists(sliced_path) or os.path.getsize(sliced_path) == 0:
+            slice_ok = trim_rc == 0
+            if trim_rc != 0 or not os.path.exists(sliced_path) or os.path.getsize(sliced_path) == 0:
                 # Fallback to audio transcode if stream copy fails
                 logger.info(f"Stream copy trimming failed for {video_id}, retrying with audio transcode...")
                 codec = "libopus" if ext == ".opus" else ("aac" if ext == ".m4a" else "copy")
@@ -1927,12 +2338,12 @@ async def _download_audio(video_id: str, output_dir: str, duration: int, start_t
                     trim_duration = end_time - (start_time or 0)
                     fb_cmd.extend(["-t", str(trim_duration)])
                 fb_cmd.extend(["-c:a", codec, "-b:a", "128k", sliced_path])
-                p_fb = await asyncio.create_subprocess_exec(
-                    *fb_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-                )
-                _, fb_err = await p_fb.communicate()
+                fb_rc, _, fb_err = await _run_ffmpeg(fb_cmd)
+                slice_ok = fb_rc == 0
+            if not slice_ok and os.path.exists(sliced_path):
+                os.remove(sliced_path)  # partial output of a failed or timed-out run
 
-            if os.path.exists(sliced_path) and os.path.getsize(sliced_path) > 0:
+            if slice_ok and os.path.exists(sliced_path) and os.path.getsize(sliced_path) > 0:
                 tag_info = dict(base_info or {})
                 if not tag_info:
                     cached_meta = database.get_cached_info(clean_base)
@@ -2005,11 +2416,19 @@ async def _download_audio(video_id: str, output_dir: str, duration: int, start_t
     safe_id = _get_cache_id(video_id)
     out_template = os.path.join(output_dir, f"{safe_id}.%(ext)s")
     
-    max_filter_dur = max(duration, MAX_DURATION_AUDIO)
+    # A base track for slicing may be longer than a sendable one, but not unbounded; every path has a
+    # size cap (--max-filesize when the server announces a size, the directory watchdog otherwise).
+    if for_slicing:
+        max_filter_dur = MAX_BASE_AUDIO_SECONDS
+        size_cap_mb, dir_cap = MAX_BASE_AUDIO_MB, MAX_BASE_AUDIO_DIR_BYTES
+    else:
+        max_filter_dur = max(duration, MAX_DURATION_AUDIO)
+        size_cap_mb, dir_cap = MAX_AUDIO_SOURCE_MB, MAX_AUDIO_DIR_BYTES
     cmd = [
         "yt-dlp",
         "--no-playlist",
         "--match-filter", f"duration<=?{max_filter_dur}",
+        "--max-filesize", f"{size_cap_mb}M",
     ]
 
     if format_selector:
@@ -2029,8 +2448,8 @@ async def _download_audio(video_id: str, output_dir: str, duration: int, start_t
         "--parse-metadata", "%(webpage_url)s:%(meta_comment)s",
         "--parse-metadata", "%(webpage_url)s:%(meta_description)s",
         "--no-warnings",
-        "--no-check-certificate", "--geo-bypass",
-        "--js-runtimes", "deno:/root/.deno/bin/deno",
+        "--geo-bypass",
+        "--js-runtimes", f"deno:{DENO_PATH}",
         "--no-cache-dir",
         "--no-config",
         "--add-header", "Accept-Language: en-US,en;q=0.9",
@@ -2048,24 +2467,13 @@ async def _download_audio(video_id: str, output_dir: str, duration: int, start_t
     
     url = _make_yt_url(video_id)
     active_proxy = _get_active_proxy(url, custom_proxy)
-    if active_proxy:
-        cmd.extend(["--proxy", active_proxy])
-        
-    cookies_path = os.path.join("data", "cookies.txt")
-    if use_cookies and os.path.exists(cookies_path):
-        _sanitize_cookies_file(cookies_path)
-        cmd.extend(["--cookies", cookies_path])
-        
-    cmd.append(url)
-    
-    try:
-        async with _download_semaphore:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-            )
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=300)
 
-        if proc.returncode != 0:
+    try:
+        returncode, stdout, stderr = await _run_ytdlp(
+            cmd, url, active_proxy=active_proxy, use_cookies=use_cookies, timeout=YTDLP_DOWNLOAD_TIMEOUT,
+            watch_dir=output_dir, max_dir_bytes=dir_cap)
+
+        if returncode != 0:
             err = stderr.decode(errors='replace').strip()
             if (start_time is not None or end_time is not None) and ("ffmpeg exited with code" in err.lower() or "403" in err or "forbidden" in err.lower()):
                 clean_base = _get_base_video_id(video_id)
@@ -2095,11 +2503,8 @@ async def _download_audio(video_id: str, output_dir: str, duration: int, start_t
                     trim_cmd.extend(["-c", "copy", "-map_chapters", "-1", sliced_path])
                     
                     logger.info(f"Trimming section {start_time or 0}-{end_time or 'inf'} locally using ffmpeg: {' '.join(trim_cmd)}")
-                    p_trim = await asyncio.create_subprocess_exec(
-                        *trim_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-                    )
-                    await p_trim.communicate()
-                    if p_trim.returncode == 0 and os.path.exists(sliced_path):
+                    trim_rc, _, _ = await _run_ffmpeg(trim_cmd)
+                    if trim_rc == 0 and os.path.exists(sliced_path):
                         tag_info = dict(base_info or {})
                         chapters = _get_video_chapters(tag_info)
                         ch_idx, chapter = _find_chapter(chapters, start_time, end_time)
@@ -2120,9 +2525,8 @@ async def _download_audio(video_id: str, output_dir: str, duration: int, start_t
             if "duration" in err.lower() or "filter" in err.lower():
                 return None, None, f"⏱ Audio is longer than {MAX_DURATION_AUDIO // 60} minutes"
             
-            cleaned_err = _clean_error(err)
             logger.warning(f"Audio download failed for {video_id}: {err}")
-            return None, None, f"yt-dlp error: {cleaned_err[:200]}"
+            return None, None, f"yt-dlp error: {_public_error(err)[:200]}"
 
         if not stdout:
             err = stderr.decode(errors='replace').strip()
@@ -2130,8 +2534,7 @@ async def _download_audio(video_id: str, output_dir: str, duration: int, start_t
             if "duration" in err.lower():
                 return None, None, f"⏱ Audio is longer than {MAX_DURATION_AUDIO // 60} minutes"
             if err:
-                cleaned_err = _clean_error(err)
-                return None, None, f"yt-dlp error: {cleaned_err[:200]}"
+                return None, None, f"yt-dlp error: {_public_error(err)[:200]}"
             return None, None, "⚠️ Audio was filtered out or restricted"
 
         info = json.loads(stdout.decode(errors='replace').strip())
@@ -2189,15 +2592,15 @@ async def _download_audio(video_id: str, output_dir: str, duration: int, start_t
         logger.error(f"Audio file not found for {video_id}. Expected: {filepath}. Dir contents: {os.listdir(output_dir)}")
         return None, info, "Download completed but file not found"
     except asyncio.TimeoutError:
-        try:
-            proc.kill()
-            await proc.wait()
-        except:
-            pass
         return None, None, "⏱ Download timed out (5 min limit)"
+    except DirTooLarge:
+        logger.warning(f"Audio download of {video_id} killed: more than {dir_cap // (1024 * 1024)} MB on disk")
+        return None, None, f"📦 Audio file exceeds {MAX_FILESIZE_MB} MB"
+    except SlotBusy:
+        return None, None, "The bot is busy right now, please try again in a minute."
     except Exception as e:
         logger.error(f"Error in _download_audio for {video_id}: {e}")
-        return None, None, f"Error: {e}"
+        return None, None, f"Error: {_public_error(e)}"
 
 
 def _get_navidrome_config() -> tuple[str | None, str | None, str | None, str | None, str | None, str]:
@@ -2256,7 +2659,7 @@ def _trigger_subsonic_scan(server_url: str, user: str, password: str = None, tok
             headers={'User-Agent': 'DeltaChatYTBot/1.0'}
         )
         with urllib.request.urlopen(req, timeout=15) as response:
-            data = json.loads(response.read().decode('utf-8'))
+            data = json.loads(response.read(STATUS_PAGE_MAX_BYTES).decode('utf-8'))
             sub_resp = data.get('subsonic-response', {})
             if sub_resp.get('status') == 'ok':
                 scan_status = sub_resp.get('scanStatus', {})
@@ -2273,19 +2676,34 @@ def _trigger_subsonic_scan(server_url: str, user: str, password: str = None, tok
         return False, f"Connection failed: {e}"
 
 
-def _sanitize_cookies_file(cookies_path: str = os.path.join("data", "cookies.txt")) -> bool:
+def _sanitize_cookies_file(cookies_path: str = COOKIES_PATH) -> bool:
     """
-    Sanitize and normalize cookies.txt on disk in-place.
+    Sanitize and normalize cookies.txt on disk in-place (see _sanitize_cookies_locked), serialised
+    by a lock so two threads never rewrite the file at once.
+    """
+    with _cookie_lock:
+        return _sanitize_cookies_locked(cookies_path)
+
+
+def _sanitize_cookies_locked(cookies_path: str) -> bool:
+    """
     Ensures '# Netscape HTTP Cookie File' magic header is present on line 1,
     fixes domain_specified flags to prevent standard library AssertionError (e.g. vk.com\tTRUE -> vk.com\tFALSE),
-    and converts irregular whitespace to tabs.
+    and converts irregular whitespace to tabs. Caller holds _cookie_lock.
+
+    The file is only read when it changed since we last left it, and only rewritten when the
+    sanitized text differs, through a unique temporary file and an atomic rename (finding M6).
     """
     if not cookies_path or not os.path.exists(cookies_path):
         return False
 
     try:
+        st = os.stat(cookies_path)
+        if _cookie_sig.get(cookies_path) == (st.st_mtime_ns, st.st_size):
+            return True
         with open(cookies_path, 'r', encoding='utf-8', errors='replace') as f:
-            raw_lines = f.readlines()
+            raw_text = f.read()
+        raw_lines = raw_text.splitlines(keepends=True)
 
         cleaned_lines = ["# Netscape HTTP Cookie File\n"]
 
@@ -2319,11 +2737,11 @@ def _sanitize_cookies_file(cookies_path: str = os.path.join("data", "cookies.txt
                 parts[1] = expected_flag
                 cleaned_lines.append(prefix + "\t".join(parts) + "\n")
 
-        # Write back to disk atomically
-        temp_file = cookies_path + ".tmp"
-        with open(temp_file, 'w', encoding='utf-8') as f:
-            f.writelines(cleaned_lines)
-        os.replace(temp_file, cookies_path)
+        new_text = "".join(cleaned_lines)
+        if new_text != raw_text:
+            _atomic_write(cookies_path, new_text)
+            st = os.stat(cookies_path)
+        _cookie_sig[cookies_path] = (st.st_mtime_ns, st.st_size)
         return True
     except Exception as e:
         logger.warning(f"Failed to sanitize {cookies_path}: {e}")
@@ -2345,6 +2763,32 @@ def _load_cookiejar(cookies_path: str):
         logger.warning(f"Failed to load sanitized cookies from {cookies_path}: {e}")
 
     return jar
+
+
+STATUS_PAGE_MAX_BYTES = 5 * 1024 * 1024
+STATUS_CACHE_SECONDS = 300
+_status_cache: dict[str, tuple[float, tuple[bool, str]]] = {}
+_status_lock = threading.Lock()
+status_checks_run = {"youtube": 0, "yandex": 0, "navidrome": 0}  # network checks actually made (tests, load numbers)
+
+
+_status_name_locks: dict[str, threading.Lock] = {}
+
+
+def _cached_status(name: str, check) -> tuple[bool, str]:
+    """Result of a service status check, reused for STATUS_CACHE_SECONDS. These checks do network
+    requests with 10 s timeouts, so the admin's /stats and /help must not repeat them every time
+    (finding L2). One check per service at a time: callers wait for the running one and reuse it."""
+    with _status_lock:
+        name_lock = _status_name_locks.setdefault(name, threading.Lock())
+    with name_lock:
+        hit = _status_cache.get(name)
+        if hit and time.monotonic() - hit[0] < STATUS_CACHE_SECONDS:
+            return hit[1]
+        status_checks_run[name] = status_checks_run.get(name, 0) + 1
+        result = check()
+        _status_cache[name] = (time.monotonic(), result)
+        return result
 
 
 def _check_youtube_status() -> tuple[bool, str]:
@@ -2379,7 +2823,7 @@ def _check_youtube_status() -> tuple[bool, str]:
     try:
         req = urllib.request.Request("https://www.youtube.com/")
         with opener.open(req, timeout=10) as response:
-            html = response.read().decode('utf-8', errors='replace')
+            html = response.read(STATUS_PAGE_MAX_BYTES).decode('utf-8', errors='replace')
             
             # Check for YouTube bot-block / reload challenge
             if "The page needs to be reloaded" in html:
@@ -2438,32 +2882,15 @@ def _check_yandex_status() -> tuple[bool, str]:
     token = os.getenv("YANDEX_TOKEN")
     if token:
         try:
-            from yandex_music import Client
-            yandex_proxy = os.getenv("YANDEX_PROXY") or os.getenv("RU_PROXY") or os.getenv("PROXY")
-            old_http = os.environ.get("HTTP_PROXY")
-            old_https = os.environ.get("HTTPS_PROXY")
-            if yandex_proxy:
-                os.environ["HTTP_PROXY"] = yandex_proxy
-                os.environ["HTTPS_PROXY"] = yandex_proxy
-            try:
-                client = Client(token).init()
-                status = client.account_status()
-                display_name = getattr(getattr(client, 'me', None), 'account', None)
-                name = getattr(display_name, 'display_name', None) or getattr(display_name, 'login', None) or "User"
-                if status.plus.has_plus:
-                    _active_yandex_tld = 'ru'
-                    return True, f"Plus ACTIVE via YANDEX_TOKEN (Account: {name})"
-                else:
-                    return False, f"Plus INACTIVE via YANDEX_TOKEN (Account: {name})"
-            finally:
-                if old_http is not None:
-                    os.environ["HTTP_PROXY"] = old_http
-                else:
-                    os.environ.pop("HTTP_PROXY", None)
-                if old_https is not None:
-                    os.environ["HTTPS_PROXY"] = old_https
-                else:
-                    os.environ.pop("HTTPS_PROXY", None)
+            client = _yandex_client(token)
+            status = client.account_status()
+            display_name = getattr(getattr(client, 'me', None), 'account', None)
+            name = getattr(display_name, 'display_name', None) or getattr(display_name, 'login', None) or "User"
+            if status.plus.has_plus:
+                _active_yandex_tld = 'ru'
+                return True, f"Plus ACTIVE via YANDEX_TOKEN (Account: {name})"
+            else:
+                return False, f"Plus INACTIVE via YANDEX_TOKEN (Account: {name})"
         except Exception as e:
             return False, f"Token verification failed ({e})"
 
@@ -2502,7 +2929,7 @@ def _check_yandex_status() -> tuple[bool, str]:
         try:
             req = urllib.request.Request(f"https://music.yandex.{tld}/handlers/library.jsx")
             with opener.open(req, timeout=10) as response:
-                data = json.loads(response.read().decode('utf-8'))
+                data = json.loads(response.read(STATUS_PAGE_MAX_BYTES).decode('utf-8'))
                 owner = data.get("owner", {})
                 login = owner.get("login")
                 name = owner.get("name") or login or "User"
@@ -2510,7 +2937,7 @@ def _check_yandex_status() -> tuple[bool, str]:
                 # Check a test track to verify plus/access on this domain
                 track_req = urllib.request.Request(f"https://music.yandex.{tld}/handlers/track.jsx?track=150402031:41648883")
                 with opener.open(track_req, timeout=10) as tr_response:
-                    tr_data = json.loads(tr_response.read().decode('utf-8'))
+                    tr_data = json.loads(tr_response.read(STATUS_PAGE_MAX_BYTES).decode('utf-8'))
                     if "track" in tr_data:
                         _active_yandex_tld = tld
                         return True, f"Plus ACTIVE on music.yandex.{tld} (Account: {name})"
@@ -2561,7 +2988,7 @@ def _check_navidrome_status() -> tuple[bool, str]:
     try:
         req = urllib.request.Request(ping_url, headers={'User-Agent': 'DeltaChatYTBot/1.0'})
         with urllib.request.urlopen(req, timeout=10) as response:
-            data = json.loads(response.read().decode('utf-8'))
+            data = json.loads(response.read(STATUS_PAGE_MAX_BYTES).decode('utf-8'))
             sub_resp = data.get('subsonic-response', {})
             if sub_resp.get('status') == 'ok':
                 server_ver = sub_resp.get('serverVersion') or sub_resp.get('version') or "OK"
@@ -2790,6 +3217,8 @@ async def _do_ytms(bot, accid, msg, video_id: str):
                             )
                             if dl_err:
                                 last_error = dl_err
+                                if dl_err.startswith(BUSY_PREFIX):
+                                    break
                                 continue
                             if dl_path and os.path.exists(dl_path):
                                 os.makedirs(CACHE_DIR, exist_ok=True)
@@ -2797,6 +3226,7 @@ async def _do_ytms(bot, accid, msg, video_id: str):
                                 safe_cache_id = _get_cache_id(video_id)
                                 saved_cache = os.path.join(CACHE_DIR, f"{safe_cache_id}{actual_ext}")
                                 shutil.move(dl_path, saved_cache)
+                                _trim_cache_size()
                                 filepath = saved_cache
                                 lrc_candidate = os.path.join(tmpdir, f"{safe_cache_id}.lrc")
                                 if os.path.exists(lrc_candidate):
@@ -2893,7 +3323,7 @@ async def _do_ytms(bot, accid, msg, video_id: str):
     except Exception as e:
         logger.error(f"Error in _do_ytms for {video_id}: {e}", exc_info=True)
         _react(bot, accid, req_msg_id, "❌")
-        _send(bot, accid, chat_id, f"❌ Error saving to Navidrome: {e}")
+        _send(bot, accid, chat_id, f"❌ Error saving to Navidrome: {_public_error(e)}")
     finally:
         with _processing_lock:
             _processing.discard(process_key)
@@ -2910,6 +3340,21 @@ def _run_download(bot, accid, msg, video_id: str, download_type: str):
 
 
 _anti_spam_warnings: dict[str, float] = {}
+_anti_spam_warnings_lock = threading.Lock()
+
+
+def _warn_anti_spam_once(key: str) -> bool:
+    """True if the "already sent recently" notice for this chat/video/type may be sent now
+    (at most once per 10 s). The map is pruned by age, so it cannot grow without bound (finding L4)."""
+    now = time.time()
+    with _anti_spam_warnings_lock:
+        if now - _anti_spam_warnings.get(key, 0) <= 10:
+            return False
+        _anti_spam_warnings[key] = now
+        if len(_anti_spam_warnings) > 200:
+            for k in [k for k, t in _anti_spam_warnings.items() if now - t > 60]:
+                del _anti_spam_warnings[k]
+        return True
 
 def _check_disk_space(bot, accid, msg) -> bool:
     """Returns True if there is enough space, False if blocked. Warns admin if low."""
@@ -2978,10 +3423,7 @@ async def _do_download(bot, accid, msg, video_id: str, download_type: str):
         if time.time() - last_sent < ANTI_SPAM_SECONDS:
             _react(bot, accid, req_msg_id, "ℹ️")
             
-            warning_key = f"{chat_id}_{video_id}_{download_type}"
-            last_warning = _anti_spam_warnings.get(warning_key, 0)
-            if time.time() - last_warning > 10:
-                _anti_spam_warnings[warning_key] = time.time()
+            if _warn_anti_spam_once(f"{chat_id}_{video_id}_{download_type}"):
                 _send(bot, accid, chat_id, "ℹ️ This video was already sent to this chat recently. Scroll up! 👆")
             return
 
@@ -3019,9 +3461,7 @@ async def _do_download(bot, accid, msg, video_id: str, download_type: str):
                 # This prevents duplicate sends if the user double-tapped the download link
                 last_sent_after_lock = database.get_last_download(chat_id, video_id, download_type)
                 if time.time() - last_sent_after_lock < ANTI_SPAM_SECONDS:
-                    warning_key = f"{chat_id}_{video_id}_{download_type}"
-                    if time.time() - _anti_spam_warnings.get(warning_key, 0) > 10:
-                        _anti_spam_warnings[warning_key] = time.time()
+                    if _warn_anti_spam_once(f"{chat_id}_{video_id}_{download_type}"):
                         _send(bot, accid, chat_id, "ℹ️ This video was already sent to this chat recently. Scroll up! 👆")
                     return
     
@@ -3125,6 +3565,10 @@ async def _do_download(bot, accid, msg, video_id: str, download_type: str):
                     if error:
                         last_error = error
                         logger.info(f"Download attempt using {cfg['desc']} failed for {video_id}: {error}.")
+                        if error.startswith(BUSY_PREFIX):
+                            _react(bot, accid, req_msg_id, "❌")
+                            _send(bot, accid, chat_id, f"❌ {error}")
+                            return
                         if "no video in this post" in error.lower() or "there is no video in this post" in error.lower():
                             _react(bot, accid, req_msg_id, "❌")
                             _send(bot, accid, chat_id, f"❌ {error}")
@@ -3155,7 +3599,8 @@ async def _do_download(bot, accid, msg, video_id: str, download_type: str):
                     safe_cache_id = _get_cache_id(video_id)
                     cache_path = os.path.join(CACHE_DIR, f"{safe_cache_id}{actual_ext}")
                     shutil.move(filepath, cache_path)
-                    
+                    _trim_cache_size()
+
                     lrc_candidate = os.path.join(tmpdir, f"{safe_cache_id}.lrc")
                     if os.path.exists(lrc_candidate):
                         shutil.move(lrc_candidate, os.path.join(CACHE_DIR, f"{safe_cache_id}.lrc"))
@@ -3426,6 +3871,14 @@ def _get_help_chat_id(bot, accid, msg):
 def help_command(bot, accid, event):
     msg = event.msg
     logger.info(f"Received /help command in chat {msg.chat_id} from {msg.from_id}")
+    if _is_dc_admin(bot, accid, msg.from_id):
+        # the admin's help includes a Navidrome check (cached, but the first one takes a network round trip)
+        _spawn(_help_reply, bot, accid, msg)
+    else:
+        _help_reply(bot, accid, msg)
+
+
+def _help_reply(bot, accid, msg):
     help_text = _get_help_text(bot, accid, msg.from_id)
     chat_id = _get_help_chat_id(bot, accid, msg)
     if chat_id != msg.chat_id:
@@ -3605,8 +4058,22 @@ def rmtransport_command(bot, accid, event):
         _send(bot, accid, msg.chat_id, "❌ Failed to remove transport. Check server logs for details.")
 
 
+def _spawn(target, *args):
+    """Run a handler's slow part in a daemon thread (tests replace this with a direct call)."""
+    threading.Thread(target=target, args=args, daemon=True).start()
+
+
 @dc_cli.on(events.NewMessage(command="/stats"))
 def stats_command(bot, accid, event):
+    """Everyone gets the counters at once. The admin part runs network checks (cached for a few
+    minutes), so for the admin the reply is built in a thread and the event thread stays free."""
+    if _is_dc_admin(bot, accid, event.msg.from_id):
+        _spawn(_stats_reply, bot, accid, event, True)
+    else:
+        _stats_reply(bot, accid, event, False)
+
+
+def _stats_reply(bot, accid, event, is_admin):
     s = database.get_stats()
     videos = s["by_type"].get("video", 0)
     audios = s["by_type"].get("audio", 0)
@@ -3616,8 +4083,6 @@ def stats_command(bot, accid, event):
     total_gb = usage.total / (1024**3)
     free_pct = (usage.free / usage.total) * 100
 
-    is_admin = _is_dc_admin(bot, accid, event.msg.from_id)
-    
     # Log for debugging
     addr = "unknown"
     try:
@@ -3637,13 +4102,13 @@ def stats_command(bot, accid, event):
     )
 
     if is_admin:
-        yt_ok, yt_msg = _check_youtube_status()
+        yt_ok, yt_msg = _cached_status("youtube", _check_youtube_status)
         yt_icon = "🟢" if yt_ok else "🔴" if ("expired" in yt_msg.lower() or "error" in yt_msg.lower() or "flagged" in yt_msg.lower() or "failed" in yt_msg.lower() or "blocked" in yt_msg.lower() or "captcha" in yt_msg.lower()) else "⚪"
 
-        ym_ok, ym_msg = _check_yandex_status()
+        ym_ok, ym_msg = _cached_status("yandex", _check_yandex_status)
         ym_icon = "🟢" if ym_ok else "🟡" if "inactive" in ym_msg.lower() else "🔴" if ("expired" in ym_msg.lower() or "error" in ym_msg.lower() or "failed" in ym_msg.lower() or "blocked" in ym_msg.lower() or "captcha" in ym_msg.lower()) else "⚪"
 
-        nav_ok, nav_msg = _check_navidrome_status()
+        nav_ok, nav_msg = _cached_status("navidrome", _check_navidrome_status)
         nav_icon = "🟢" if nav_ok else "🔴" if ("error" in nav_msg.lower() or "failed" in nav_msg.lower()) else "⚪"
         reply += (
             f"\n💾 **Disk Space (Admin only)**\n"
@@ -3682,20 +4147,22 @@ def initadmin_command(bot, accid, event):
 
     contact = bot.rpc.get_contact(accid, msg.from_id)
     email = contact.address
-    database.set_config("admin_dc_email", email)
 
+    # The admin is identified by key, so there is nothing to claim with a contact that has no key yet.
     fp = _get_contact_fingerprint(bot, accid, msg.from_id, contact=contact)
-    if fp:
-        first_fp = fp.split(',')[0]
-        database.set_admin_fingerprint(first_fp)
+    if not fp:
         _send(bot, accid, msg.chat_id,
-              f"✅ You are now the admin!\n\nEmail: `{email}`\nFingerprint: `{first_fp[-8:]}`")
-    else:
-        _send(bot, accid, msg.chat_id,
-              f"✅ You are now the admin!\n\nEmail: `{email}`\n⚠️ Fingerprint not available yet (will be used after key exchange).")
+              "❌ I cannot see your encryption key yet, so I cannot tell who you are. "
+              "Send me another message from your Delta Chat app (with encryption enabled) and run /initadmin again.")
+        return
+    first_fp = fp.split(',')[0]
+    database.set_admin_fingerprint(first_fp)
+    database.set_config("admin_dc_email", email)
+    _send(bot, accid, msg.chat_id,
+          f"✅ You are now the admin!\n\nEmail: `{email}`\nFingerprint: `{first_fp[-8:]}`")
 
 
-def _get_help_text(bot, accid, from_id):
+def _get_help_text(bot, accid, from_id, include_status=True):
     contact = bot.rpc.get_contact(accid, from_id)
     sender_email = contact.address
 
@@ -3724,9 +4191,10 @@ def _get_help_text(bot, accid, from_id):
     elif is_actually_admin:
         fp_suffix = f" ({admin_fp[-8:].upper()})" if admin_fp else ""
         help_text += f"\n👑 **Admin:** `{admin_email}`{fp_suffix}\n"
-        nav_ok, nav_msg = _check_navidrome_status()
-        nav_icon = "🟢" if nav_ok else "🔴" if ("error" in nav_msg.lower() or "failed" in nav_msg.lower()) else "⚪"
-        help_text += f"📻 **Navidrome:** {nav_icon} `{nav_msg}`\n"
+        if include_status:
+            nav_ok, nav_msg = _cached_status("navidrome", _check_navidrome_status)
+            nav_icon = "🟢" if nav_ok else "🔴" if ("error" in nav_msg.lower() or "failed" in nav_msg.lower()) else "⚪"
+            help_text += f"📻 **Navidrome:** {nav_icon} `{nav_msg}`\n"
         help_text += "\n**Admin Commands:**\n"
         help_text += "/ytms <url> — Save audio to Navidrome library\n"
         help_text += "/ytms_<video_id> — Save audio to Navidrome by ID\n"
@@ -3738,6 +4206,82 @@ def _get_help_text(bot, accid, from_id):
 
 
 # ── YouTube link auto-detection and /yt_ID, /ytm_ID handlers ──
+
+# ── Link auto-info limits (finding H3) ──
+# Every message with a link starts a thread that may run yt-dlp, fetch a thumbnail and post a
+# message with an attachment to the whole chat. Per user and per chat sliding windows keep one
+# chatty member from using up the bot, the mail relay's send quota and the YouTube account.
+
+_link_info_hits: dict[tuple[str, int], collections.deque] = {}
+_link_info_lock = threading.Lock()
+_link_info_threads = threading.BoundedSemaphore(MAX_LINK_INFO_THREADS)
+_link_info_dropped = {"rate": 0, "busy": 0}
+_link_shown: dict[tuple[int, str], float] = {}
+
+
+def _window_ok(key, limit_window, now: float) -> bool:
+    limit, window = limit_window
+    dq = _link_info_hits.get(key)
+    if dq is None:
+        return True
+    while dq and now - dq[0] >= window:
+        dq.popleft()
+    return len(dq) < limit
+
+
+def _link_info_allowed(chat_id: int, from_id: int, now: float | None = None) -> bool:
+    """True and records the request if this user and this chat are under their link-info limits."""
+    now = time.monotonic() if now is None else now
+    ukey, ckey = ("u", from_id), ("c", chat_id)
+    with _link_info_lock:
+        if not (_window_ok(ukey, LINK_INFO_USER_LIMIT, now) and _window_ok(ckey, LINK_INFO_CHAT_LIMIT, now)):
+            _link_info_dropped["rate"] += 1
+            return False
+        for key in (ukey, ckey):
+            _link_info_hits.setdefault(key, collections.deque()).append(now)
+        if len(_link_info_hits) > 1000:
+            for key in [k for k, dq in _link_info_hits.items() if not dq or now - dq[-1] > 120]:
+                del _link_info_hits[key]
+        return True
+
+
+def _mark_link_shown(chat_id: int, video_id: str, now: float | None = None) -> bool:
+    """Record that link info for this link is shown in this chat; True if it was shown there recently."""
+    now = time.monotonic() if now is None else now
+    key = (chat_id, video_id)
+    with _link_info_lock:
+        last = _link_shown.get(key)
+        _link_shown[key] = now
+        if len(_link_shown) > 500:
+            for k in [k for k, t in _link_shown.items() if now - t > LINK_INFO_REPEAT_SECONDS]:
+                del _link_shown[k]
+        return last is not None and now - last < LINK_INFO_REPEAT_SECONDS
+
+
+def _start_link_info(bot, accid, msg, target, args) -> bool:
+    """Start a link-info thread unless the user or chat is over its limit or too many are running."""
+    if not _link_info_allowed(msg.chat_id, msg.from_id):
+        logger.info(f"Link info rate limit: ignoring link from {msg.from_id} in chat {msg.chat_id}")
+        return False
+    if not _link_info_threads.acquire(blocking=False):
+        _link_info_dropped["busy"] += 1
+        logger.info(f"Link info busy ({MAX_LINK_INFO_THREADS} running): ignoring link in chat {msg.chat_id}")
+        return False
+
+    def _run():
+        try:
+            target(*args)
+        finally:
+            _link_info_threads.release()
+
+    try:
+        _react(bot, accid, msg.id, "🤖")
+        threading.Thread(target=_run, daemon=True).start()
+    except BaseException:
+        _link_info_threads.release()
+        raise
+    return True
+
 
 def _handle_yandex_preview(bot, accid, msg, yandex_url: str):
     """Resolve Yandex preview URL and pass to standard info handler."""
@@ -3787,9 +4331,7 @@ def on_new_message(bot, accid, event):
             video_id = yt_match.group(1)
         video_id = video_id.rstrip(")]},;:.")
         logger.info(f"Auto-detected YouTube link in chat {msg.chat_id} from {msg.from_id}: {video_id}")
-        _react(bot, accid, msg.id, "🤖")
-        t = threading.Thread(target=_handle_link_info, args=(bot, accid, msg, video_id), daemon=True)
-        t.start()
+        _start_link_info(bot, accid, msg, _handle_link_info, (bot, accid, msg, video_id))
         return
 
     # 2.6. Auto-detect Yandex Video Preview links
@@ -3797,9 +4339,7 @@ def on_new_message(bot, accid, event):
     if yandex_match:
         yandex_url = yandex_match.group(0).rstrip(")]},;:.")
         logger.info(f"Auto-detected Yandex preview link in chat {msg.chat_id} from {msg.from_id}: {yandex_url}")
-        _react(bot, accid, msg.id, "🤖")
-        t = threading.Thread(target=_handle_yandex_preview, args=(bot, accid, msg, yandex_url), daemon=True)
-        t.start()
+        _start_link_info(bot, accid, msg, _handle_yandex_preview, (bot, accid, msg, yandex_url))
         return
 
     # 2.5. Auto-detect other supported links (Vimeo, Twitter, Insta, PeerTube, etc.)
@@ -3816,32 +4356,35 @@ def on_new_message(bot, accid, event):
             t.start()
             return
 
-        _react(bot, accid, msg.id, "🤖")
-        t = threading.Thread(target=_handle_link_info, args=(bot, accid, msg, video_id), daemon=True)
-        t.start()
+        _start_link_info(bot, accid, msg, _handle_link_info, (bot, accid, msg, video_id))
         return
 
-    # 3. Welcome new users in private chats
+    # 3. Welcome new users in private chats (never in groups)
     try:
-        chat_info = bot.rpc.get_basic_chat_info(accid, msg.chat_id)
-        is_private = False
-        if isinstance(chat_info, dict):
-            is_private = (chat_info.get("type") == 1)
-        else:
-            is_private = (getattr(chat_info, "type", 1) == 1)
-
-        if is_private:
-            greeted_key = f"greeted_{msg.from_id}"
-            if not database.get_config(greeted_key):
-                help_text = _get_help_text(bot, accid, msg.from_id)
-                _send(bot, accid, msg.chat_id, help_text)
-                database.set_config(greeted_key, "1")
+        if _is_private_chat(bot, accid, msg.chat_id) and not database.has_greeted(msg.from_id):
+            help_text = _get_help_text(bot, accid, msg.from_id, include_status=False)
+            _send(bot, accid, msg.chat_id, help_text)
+            database.mark_greeted(msg.from_id)
     except Exception as e:
         logger.error(f"Greeting check error: {e}")
 
 
+_IMAGE_MAGIC = (b"\xff\xd8\xff", b"\x89PNG\r\n\x1a\n", b"GIF87a", b"GIF89a")
+
+
+def _looks_like_image(data: bytes) -> bool:
+    """JPEG, PNG, GIF or WebP by magic bytes: nothing else is saved as a thumbnail or embedded as cover art."""
+    if not data:
+        return False
+    return data.startswith(_IMAGE_MAGIC) or (data[:4] == b"RIFF" and data[8:12] == b"WEBP")
+
+
 def _download_thumbnail(thumbnail_url: str, safe_id: str) -> str | None:
-    """Download thumbnail image with proper User-Agent and save to THUMB_CACHE_DIR."""
+    """Download thumbnail image and save to THUMB_CACHE_DIR.
+
+    The URL comes from a page chosen by a chat user, so it goes through the guard (public addresses
+    only, checked on every connection and redirect hop), is capped at THUMB_MAX_BYTES and must be an
+    image (finding H2)."""
     if not thumbnail_url or not (thumbnail_url.startswith("http://") or thumbnail_url.startswith("https://")):
         return None
     if not is_safe_url(thumbnail_url):
@@ -3850,13 +4393,14 @@ def _download_thumbnail(thumbnail_url: str, safe_id: str) -> str | None:
     try:
         os.makedirs(THUMB_CACHE_DIR, exist_ok=True)
         persist_thumb = os.path.join(THUMB_CACHE_DIR, f"{safe_id}.jpg")
-        req = urllib.request.Request(thumbnail_url, headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'})
-        with urllib.request.urlopen(req, timeout=10) as r:
-            data = r.read(5 * 1024 * 1024)
-        if data:
-            with open(persist_thumb, 'wb') as f:
-                f.write(data)
-            return persist_thumb
+        data = _http_fetch(thumbnail_url, max_bytes=THUMB_MAX_BYTES, total_timeout=15.0,
+                           headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'})
+        if not _looks_like_image(data):
+            logger.warning(f"Thumbnail from {thumbnail_url} is not an image; ignored")
+            return None
+        with open(persist_thumb, 'wb') as f:
+            f.write(data)
+        return persist_thumb
     except Exception as e:
         logger.error(f"Failed to download thumbnail from {thumbnail_url}: {e}")
     return None
@@ -3871,6 +4415,9 @@ def _handle_link_info(bot, accid, msg, video_id: str):
         return
 
     safe_id = _get_cache_id(video_id)
+    # The same link shown again in the same chat within a few minutes goes out as text only: no
+    # thumbnail fetch and no attachment for every member to download.
+    repeat = _mark_link_shown(msg.chat_id, video_id)
     # 1. Check Cache
     cached = database.get_cached_info(video_id)
     if cached:
@@ -3879,11 +4426,11 @@ def _handle_link_info(bot, accid, msg, video_id: str):
             info = json.loads(info_json)
             # Check if thumb still exists, or re-download if missing
             thumb_path = cached_thumb if cached_thumb and os.path.exists(cached_thumb) else None
-            if not thumb_path and info.get("thumbnail"):
+            if not thumb_path and info.get("thumbnail") and not repeat:
                 thumb_path = _download_thumbnail(info["thumbnail"], safe_id)
                 if thumb_path:
                     database.set_cached_info(video_id, info_json, thumb_path)
-            _display_link_info(bot, accid, msg, video_id, info, thumb_path)
+            _display_link_info(bot, accid, msg, video_id, info, None if repeat else thumb_path)
             return
         except Exception as e:
             logger.error(f"Failed to load cached info for {video_id}: {e}")
@@ -3892,7 +4439,8 @@ def _handle_link_info(bot, accid, msg, video_id: str):
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     try:
-        info, error, _ = loop.run_until_complete(_fetch_video_info_with_fallback(video_id))
+        info, error, _ = loop.run_until_complete(
+            _fetch_video_info_with_fallback(video_id, budget=LINK_INFO_BUDGET, slot_wait=SLOT_WAIT_LINK_INFO))
     finally:
         loop.close()
 
@@ -3908,7 +4456,7 @@ def _handle_link_info(bot, accid, msg, video_id: str):
         return
 
     # 3. Handle thumbnail (persist it)
-    thumb_path = _download_thumbnail(info.get("thumbnail"), safe_id)
+    thumb_path = None if repeat else _download_thumbnail(info.get("thumbnail"), safe_id)
 
     # 4. Save to Cache
     try:
@@ -3930,7 +4478,7 @@ def _display_link_info(bot, accid, msg, video_id: str, info: dict, thumb_path: s
     duration = original_duration
     full_url = _extract_video_id(video_id) or video_id
     start_time, end_time = _parse_time_param(full_url)
-    chapters = _get_video_chapters(info)
+    chapters = _get_video_chapters(info, lookup_comments=True)  # the one place that may look at the comments
     ch_idx, chapter = _find_chapter(chapters, start_time, end_time)
 
     # Determine effective duration
@@ -4177,47 +4725,57 @@ def _display_link_info(bot, accid, msg, video_id: str, info: dict, thumb_path: s
     _send(bot, accid, msg.chat_id, "\n".join(lines), file=thumb_path)
 
 
+_cache_trim_lock = threading.Lock()
+
+
+def _trim_cache_size() -> None:
+    """Delete the oldest cache files while the cache is over CACHE_MAX_SIZE. Runs after every
+    download (one listdir of the cache) so the cache cannot sit far over its limit for an hour."""
+    if not os.path.exists(CACHE_DIR):
+        return
+    with _cache_trim_lock:
+        files = []
+        total_size = 0
+        for entry in os.scandir(CACHE_DIR):
+            try:
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                st = entry.stat()
+            except OSError:
+                continue
+            files.append((entry.path, st.st_mtime, st.st_size))
+            total_size += st.st_size
+        if total_size <= CACHE_MAX_SIZE:
+            return
+        files.sort(key=lambda x: x[1])  # oldest first
+        for path, mtime, size in files:
+            logger.info(f"Cache limit exceeded, removing oldest: {os.path.basename(path)}")
+            try:
+                os.remove(path)
+            except OSError:
+                continue
+            total_size -= size
+            if total_size <= CACHE_MAX_SIZE:
+                break
+
+
 def _clean_cache_once(now: float = None):
     """Perform a single pass of cache and thumbnail cleanup, plus database retention pruning."""
     if now is None:
         now = time.time()
 
     if os.path.exists(CACHE_DIR):
-        files = []
-        total_size = 0
-
         for f in os.listdir(CACHE_DIR):
             path = os.path.join(CACHE_DIR, f)
             if not os.path.isfile(path):
                 continue
-            
-            mtime = os.path.getmtime(path)
-            size = os.path.getsize(path)
-            
-            if now - mtime > CACHE_MAX_AGE:
+            if now - os.path.getmtime(path) > CACHE_MAX_AGE:
                 logger.info(f"Removing old cache file: {f}")
                 try:
                     os.remove(path)
                 except OSError:
                     pass
-                continue
-            
-            files.append((path, mtime, size))
-            total_size += size
-
-        # If still over size limit, remove oldest files
-        if total_size > CACHE_MAX_SIZE:
-            # Sort by mtime (oldest first)
-            files.sort(key=lambda x: x[1])
-            for path, mtime, size in files:
-                logger.info(f"Cache limit exceeded, removing oldest: {os.path.basename(path)}")
-                try:
-                    os.remove(path)
-                except OSError:
-                    pass
-                total_size -= size
-                if total_size <= CACHE_MAX_SIZE:
-                    break
+        _trim_cache_size()
 
     # Also clean thumbnails older than CACHE_MAX_AGE
     if os.path.exists(THUMB_CACHE_DIR):
@@ -4287,6 +4845,9 @@ def on_init(bot, args):
     
     # Ensure cache dir exists
     os.makedirs(CACHE_DIR, exist_ok=True)
+    removed = _clean_leftover_temp_dirs()
+    if removed:
+        bot.logger.info(f"Removed {removed} leftover temp download directories from a previous run.")
     
     # Start background loop thread
     bg_thread = threading.Thread(target=_run_background_loop, daemon=True)
@@ -4336,19 +4897,74 @@ def on_init(bot, args):
             bot.logger.warning(f"Could not set avatar: {e}")
 
 
+def _clean_leftover_temp_dirs() -> int:
+    """Remove download directories a crash (OOM kill, restart) left in the temp directory: the
+    container keeps its writable layer across restarts (finding L4)."""
+    removed = 0
+    tmp = tempfile.gettempdir()
+    for prefix in ("ytbot_", "ytms_"):
+        for path in glob.glob(os.path.join(glob.escape(tmp), prefix + "*")):
+            try:
+                if os.path.isdir(path):
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    os.unlink(path)
+                removed += 1
+            except OSError:
+                pass
+    return removed
+
+
 def _check_cookies_on_startup(bot):
     """Check YouTube and Yandex Music accounts and configuration on startup."""
     # Check YouTube status
-    yt_ok, yt_msg = _check_youtube_status()
+    yt_ok, yt_msg = _cached_status("youtube", _check_youtube_status)
     yt_icon = "✅" if yt_ok else "ℹ️" if ("guest" in yt_msg.lower() or "not configured" in yt_msg.lower()) else "⚠️"
     bot.logger.info(f"YouTube Status: {yt_icon} {yt_msg}")
     print(f"YouTube Status: {yt_icon} {yt_msg}")
 
     # Check Yandex Music status
-    ym_ok, ym_msg = _check_yandex_status()
+    ym_ok, ym_msg = _cached_status("yandex", _check_yandex_status)
     ym_icon = "✅" if ym_ok else "ℹ️" if ("guest" in ym_msg.lower() or "not configured" in ym_msg.lower()) else "⚠️"
     bot.logger.info(f"Yandex Music Status: {ym_icon} {ym_msg}")
     print(f"Yandex Music Status: {ym_icon} {ym_msg}")
+
+
+OTHER_BOT_CACHE_SECONDS = 3600
+OTHER_BOT_SCAN_LIMIT = 200      # members looked at per scan (once per hour per group); further members are not looked at
+_other_bot_cache: dict[tuple[int, int], tuple[float, bool]] = {}
+_other_bot_lock = threading.Lock()
+other_bot_scans = {"scans": 0, "get_contact_calls": 0}  # used by the tests and the load numbers
+
+
+def _chat_has_other_bot(bot, accid, chat_id) -> bool:
+    """Is another bot in this group? Answered from a one-hour cache; a scan asks for at most
+    OTHER_BOT_SCAN_LIMIT members (finding L2: it used to be one RPC per member for every /stats)."""
+    key = (accid, chat_id)
+    now = time.monotonic()
+    with _other_bot_lock:
+        hit = _other_bot_cache.get(key)
+        if hit and now - hit[0] < OTHER_BOT_CACHE_SECONDS:
+            return hit[1]
+    other_bot_scans["scans"] += 1
+    contacts = bot.rpc.get_chat_contacts(accid, chat_id)
+    bot_count = 0
+    for contact_id in list(contacts)[:OTHER_BOT_SCAN_LIMIT]:
+        if contact_id == 1:
+            bot_count += 1
+            continue
+        other_bot_scans["get_contact_calls"] += 1
+        c = bot.rpc.get_contact(accid, contact_id)
+        if getattr(c, "is_bot", False):
+            bot_count += 1
+            if bot_count > 1:
+                break
+    result = bot_count > 1
+    with _other_bot_lock:
+        if len(_other_bot_cache) > 500:
+            _other_bot_cache.clear()
+        _other_bot_cache[key] = (now, result)
+    return result
 
 
 def setup_custom_command_parser(bot, allowed_prefixes):
@@ -4410,18 +5026,7 @@ def setup_custom_command_parser(bot, allowed_prefixes):
                 
                 if is_group:
                     try:
-                        contacts = bot.rpc.get_chat_contacts(accid, event.msg.chat_id)
-                        bot_count = 0
-                        for contact_id in contacts:
-                            if contact_id == 1:
-                                bot_count += 1
-                                continue
-                            c = bot.rpc.get_contact(accid, contact_id)
-                            if getattr(c, "is_bot", False):
-                                bot_count += 1
-                                if bot_count > 1:
-                                    break
-                        if bot_count > 1:
+                        if _chat_has_other_bot(bot, accid, event.msg.chat_id):
                             event.command = ""
                             event.payload = ""
                     except Exception:
@@ -4452,7 +5057,7 @@ def on_start(bot, _args):
 
         # Check Navidrome status asynchronously on startup
         def _check_navidrome_on_startup():
-            nav_ok, nav_msg = _check_navidrome_status()
+            nav_ok, nav_msg = _cached_status("navidrome", _check_navidrome_status)
             icon = "✅" if nav_ok else "⚠️"
             logger.info(f"Navidrome Status: {icon} {nav_msg}")
             print(f"Navidrome Status: {icon} {nav_msg}")

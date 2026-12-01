@@ -77,7 +77,21 @@ def init_db():
                 )
             ''')
             cursor.execute('CREATE INDEX IF NOT EXISTS idx_info_cache_created_at ON info_cache(created_at)')
-            
+
+            # Contacts that got the welcome text (was one "greeted_<id>" config row each, never pruned)
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS greeted (
+                    contact_id INTEGER PRIMARY KEY,
+                    created_at INTEGER DEFAULT (strftime('%s','now'))
+                )
+            ''')
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_greeted_created_at ON greeted(created_at)")
+            cursor.execute(
+                "INSERT OR IGNORE INTO greeted (contact_id) "
+                "SELECT CAST(substr(key, 9) AS INTEGER) FROM config WHERE substr(key, 1, 8) = 'greeted_'"
+            )
+            cursor.execute("DELETE FROM config WHERE substr(key, 1, 8) = 'greeted_'")
+
             conn.commit()
         finally:
             conn.close()
@@ -265,7 +279,8 @@ def cleanup_old_records(retention_days: int = 30) -> dict[str, int]:
     downloads_cutoff = now - (retention_days * 86400)
     url_cutoff = now - 604800  # 7 days
     cache_cutoff = now - 86400  # 24 hours
-    counts = {"downloads": 0, "url_map": 0, "info_cache": 0}
+    greeted_cutoff = now - (365 * 86400)
+    counts = {"downloads": 0, "url_map": 0, "info_cache": 0, "greeted": 0}
 
     with _lock:
         conn = _connect()
@@ -277,8 +292,27 @@ def cleanup_old_records(retention_days: int = 30) -> dict[str, int]:
             counts["url_map"] = cursor.rowcount
             cursor.execute("DELETE FROM info_cache WHERE created_at < ?", (cache_cutoff,))
             counts["info_cache"] = cursor.rowcount
+            cursor.execute("DELETE FROM greeted WHERE created_at < ?", (greeted_cutoff,))
+            counts["greeted"] = cursor.rowcount
             conn.commit()
             return counts
+        finally:
+            conn.close()
+
+def has_greeted(contact_id: int) -> bool:
+    with _lock:
+        conn = _connect()
+        try:
+            return conn.execute("SELECT 1 FROM greeted WHERE contact_id = ?", (int(contact_id),)).fetchone() is not None
+        finally:
+            conn.close()
+
+def mark_greeted(contact_id: int):
+    with _lock:
+        conn = _connect()
+        try:
+            conn.execute("INSERT OR REPLACE INTO greeted (contact_id) VALUES (?)", (int(contact_id),))
+            conn.commit()
         finally:
             conn.close()
 
