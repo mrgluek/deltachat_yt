@@ -5,6 +5,8 @@
 # they are http(s), which ffmpeg sends through the proxy (http_proxy in its environment) with a
 # protocol whitelist. Local inputs (file:, plain paths) pass unchanged.
 REAL="${FFMPEG_REAL:-/usr/bin/ffmpeg}"
+PROTOCOLS="http,https,tls,tcp,crypto,httpproxy"
+FORMATS="hls,dash,mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,mpegts,mpeg,flv,ogg,mp3,aac,ac3,eac3,wav,flac,asf,avi,caf,amr,h264,hevc"
 n=$#
 i=0
 while [ "$i" -lt "$n" ]; do
@@ -13,8 +15,18 @@ while [ "$i" -lt "$n" ]; do
         v="$1"; shift; i=$((i + 1))
         case "$v" in
             http://*|https://*)
-                set -- "$@" -protocol_whitelist http,https,tls,tcp,crypto,httpproxy -i "$v" ;;
+                # protocols: what an http(s) fetch through the proxy needs, nothing else; formats: ordinary media
+                # containers only, since demuxers such as imf, sdp or rtsp open further URLs named in the data
+                # they parse, and tcp:// would then go around the proxy
+                set -- "$@" -protocol_whitelist "$PROTOCOLS" -format_whitelist "$FORMATS" -i "$v" ;;
             file:*)
+                # local files yt-dlp downloaded itself: its temp directories only (defence in depth; a page
+                # cannot normally make yt-dlp pass a file: URL at all)
+                case "${v#file:}" in
+                    *..*) echo "ffmpeg guard: input not allowed: ${v%%:*}" >&2; exit 1 ;;
+                    /tmp/*|/app/data/*) ;;
+                    /*) echo "ffmpeg guard: input not allowed: ${v%%:*}" >&2; exit 1 ;;
+                esac
                 set -- "$@" -i "$v" ;;
             *)
                 case "${v%%/*}" in

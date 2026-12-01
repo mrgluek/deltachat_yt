@@ -407,6 +407,129 @@ class ProxyTests(LocalNetwork):
             self.assertIn(b"400", s.recv(100))
             s.close()
 
+    def _raw(self, proxy, data, read=True, timeout=5):
+        c = socket.create_connection(("127.0.0.1", proxy.server_address[1]), timeout=timeout)
+        c.sendall(data)
+        out = c.recv(4096) if read else b""
+        c.close()
+        return out
+
+    def test_ambiguous_requests_are_refused(self):
+        """Anything another parser could read differently is refused instead of forwarded."""
+        origin = _KeepAliveOrigin()
+        self.addCleanup(origin.shutdown)
+        self.addCleanup(origin.server_close)
+        port = origin.server_address[1]
+        base = f"POST http://pub.example.org:{port}/p HTTP/1.1\r\n"
+        bad = [
+            base + "Content-Length: 0\r\nContent-Length: 20\r\n\r\n",
+            base + "Content-Length: +5\r\n\r\nhello",
+            base + "Content-Length: 5_0\r\n\r\n",
+            base + "Content-Length: -1\r\n\r\n",
+            base + "X-A: a\nTransfer-Encoding: chunked\r\n\r\n",
+            base + "Content-Length: 5\r\n folded: value\r\n\r\nhello",
+            base + "Content-Length : 5\r\n\r\nhello",
+            base + "no colon here\r\n\r\n",
+            base + "Transfer-Encoding : chunked\r\n\r\n",
+        ]
+        with netsafe.SafeProxy() as proxy:
+            for req in bad:
+                self.assertIn(b"400", self._raw(proxy, req.encode("latin-1")), req)
+        self.assertEqual(origin.requests, [])
+
+    def test_host_header_is_the_validated_host(self):
+        seen = []
+
+        class H(socketserver.BaseRequestHandler):
+            def handle(self):
+                data = self.request.recv(4096)
+                seen.append(data.decode("latin-1"))
+                self.request.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+        srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), H)
+        srv.daemon_threads = True
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+        port = srv.server_address[1]
+        with netsafe.SafeProxy() as proxy:
+            self._raw(proxy, f"GET http://pub.example.org:{port}/x HTTP/1.1\r\nHost: internal.corp\r\nX-Keep: 1\r\n\r\n".encode())
+        self.assertIn(f"Host: pub.example.org:{port}", seen[0])
+        self.assertNotIn("internal.corp", seen[0])
+        self.assertIn("X-Keep: 1", seen[0])
+
+    def test_slow_drip_response_head_does_not_hold_the_slot(self):
+        class H(socketserver.BaseRequestHandler):
+            def handle(self):
+                self.request.recv(4096)
+                try:
+                    for _ in range(50):
+                        self.request.sendall(b"X")
+                        time.sleep(0.3)
+                except OSError:
+                    pass
+        srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), H)
+        srv.daemon_threads = True
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+        port = srv.server_address[1]
+        with patch.object(netsafe, "RESPONSE_HEAD_DEADLINE", 1.0), netsafe.SafeProxy(max_conns=1) as proxy:
+            started = time.monotonic()
+            out = self._raw(proxy, f"GET http://pub.example.org:{port}/x HTTP/1.1\r\n\r\n".encode(), timeout=10)
+            self.assertIn(b"502", out)
+            self.assertLess(time.monotonic() - started, 4)
+            # the single slot is free again
+            self.assertIn(b"502", self._raw(proxy, f"GET http://pub.example.org:{port}/x HTTP/1.1\r\n\r\n".encode(), timeout=10))
+
+    def test_interim_response_and_final_answer_in_one_packet(self):
+        class H(socketserver.BaseRequestHandler):
+            def handle(self):
+                self.request.recv(4096)
+                self.request.sendall(b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\nok")
+                time.sleep(0.3)
+        srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), H)
+        srv.daemon_threads = True
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+        port = srv.server_address[1]
+        with netsafe.SafeProxy() as proxy:
+            c = socket.create_connection(("127.0.0.1", proxy.server_address[1]), timeout=5)
+            c.sendall(f"GET http://pub.example.org:{port}/x HTTP/1.1\r\n\r\n".encode())
+            data = b""
+            while data.count(b"ok") < 1:
+                chunk = c.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+            c.close()
+        self.assertEqual(data.count(b"HTTP/1.1"), 2)
+        self.assertEqual(data.count(b"Connection: close"), 2)
+        self.assertNotIn(b"keep-alive", data)
+        self.assertTrue(data.endswith(b"\r\n\r\nok"))
+
+    def test_protocol_switch_is_only_relayed_when_the_client_asked(self):
+        class H(socketserver.BaseRequestHandler):
+            def handle(self):
+                self.request.recv(4096)
+                self.request.sendall(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: x\r\n\r\n")
+                time.sleep(0.3)
+        srv = socketserver.ThreadingTCPServer(("127.0.0.1", 0), H)
+        srv.daemon_threads = True
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        self.addCleanup(srv.server_close)
+        port = srv.server_address[1]
+        with netsafe.SafeProxy() as proxy:
+            self.assertIn(b"502", self._raw(proxy, f"GET http://pub.example.org:{port}/x HTTP/1.1\r\n\r\n".encode()))
+            self.assertIn(b"101", self._raw(proxy, f"GET http://pub.example.org:{port}/x HTTP/1.1\r\nUpgrade: x\r\n\r\n".encode()))
+
+    def test_busy_dns_is_a_503_not_a_block(self):
+        with netsafe.SafeProxy() as proxy:
+            with patch.object(netsafe, "resolve_public", side_effect=netsafe.DnsBusy("DNS busy")):
+                self.assertIn(b"503", self._raw(proxy, b"CONNECT media.example.org:443 HTTP/1.1\r\n\r\n"))
+            self.assertEqual(proxy.blocked, 0)
+
     def test_bad_ports_do_not_crash_the_handler(self):
         with netsafe.SafeProxy() as proxy:
             for target in (b"CONNECT pub.example.org:99999 HTTP/1.1\r\n\r\n", b"CONNECT pub.example.org:abc HTTP/1.1\r\n\r\n",

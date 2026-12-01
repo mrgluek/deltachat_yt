@@ -275,18 +275,30 @@ class TestFfmpegGuard(unittest.TestCase):
     def test_http_inputs_get_a_whitelist_and_keep_their_options(self):
         rc, argv, _ = self._run("-y", "-headers", "User-Agent: x", "-i", "https://media.example.org/a.mp4", "-c", "copy", "out.mp4")
         self.assertEqual(rc, 0)
-        self.assertEqual(argv, ["-y", "-headers", "User-Agent: x", "-protocol_whitelist", "http,https,tls,tcp,crypto,httpproxy",
-                                "-i", "https://media.example.org/a.mp4", "-c", "copy", "out.mp4"])
+        self.assertEqual(argv[:4], ["-y", "-headers", "User-Agent: x", "-protocol_whitelist"])
+        self.assertEqual(argv[4], "http,https,tls,tcp,crypto,httpproxy")
+        self.assertEqual(argv[5], "-format_whitelist")
+        for needed in ("hls", "dash", "mov", "mp4", "matroska", "webm", "mpegts"):
+            self.assertIn(needed, argv[6].split(","))
+        for refused in ("imf", "sdp", "rtsp", "concat", "ffconcat", "lavfi"):
+            self.assertNotIn(refused, argv[6].split(","))
+        self.assertEqual(argv[7:], ["-i", "https://media.example.org/a.mp4", "-c", "copy", "out.mp4"])
 
     def test_two_inputs_each_checked(self):
         rc, argv, _ = self._run("-i", "http://a.example/v", "-i", "https://b.example/a", "-map", "0:v", "o.mp4")
         self.assertEqual(rc, 0)
         self.assertEqual(argv.count("-protocol_whitelist"), 2)
+        self.assertEqual(argv.count("-format_whitelist"), 2)
 
     def test_local_inputs_pass_unchanged(self):
-        for local in ("file:/tmp/x.mp4", "/tmp/x.mp4", "x.mp4", "dir/with space/x.mp4"):
+        for local in ("file:/tmp/ytbot_ab/x.mp4", "file:/app/data/cache/x.mp4", "file:rel/x.mp4", "/tmp/x.mp4", "x.mp4", "dir/with space/x.mp4"):
             rc, argv, _ = self._run("-i", local, "o.mp4")
             self.assertEqual((rc, argv), (0, ["-i", local, "o.mp4"]), local)
+
+    def test_file_urls_outside_the_download_directories_are_refused(self):
+        for bad in ("file:///etc/passwd", "file:/etc/passwd", "file:/root/.ssh/id_rsa", "file:../../etc/passwd", "file:/tmp/../etc/passwd"):
+            rc, argv, err = self._run("-i", bad, "o.mp4")
+            self.assertEqual((rc, argv), (1, []), bad)
 
     def test_other_network_and_wrapper_protocols_are_refused(self):
         for bad in ("rtsp://172.20.0.1:554/x", "rtmp://h/live/x", "tcp://172.20.0.1:6379", "udp://h:1", "mms://h/x", "ftp://h/x",
@@ -519,6 +531,27 @@ class TestM5CommentLookups(Base):
             for _ in range(5):
                 bot._get_video_chapters(self._info())
         self.assertEqual(calls, [])
+
+    @unittest.skipUnless(NEW, "NEW-ONLY")
+    def test_a_failed_lookup_is_not_remembered_as_no_tracklist(self):
+        page_ok = b'"INNERTUBE_API_KEY":"k" "token":"t1" "token":"t2"'
+        cases = {
+            "consent page without api key": [b"<html>consent</html>"],
+            "every continuation request fails": [page_ok] + [OSError("429")] * 2,
+            "page request fails": [OSError("proxy down")],
+        }
+        for label, answers in cases.items():
+            bot._comment_chapters_mem.clear()
+            with self.subTest(label):
+                with patch.object(bot, "_http_fetch", side_effect=list(answers) * 3):
+                    self.assertEqual(bot._get_video_chapters(self._info(), lookup_comments=True), [])
+                found, _ = bot._comment_chapters_cached(f"https://www.youtube.com/watch?v={VID}")
+                self.assertFalse(found, "an error must not be stored as 'no tracklist'")
+        # a lookup that was answered and found nothing is stored
+        bot._comment_chapters_mem.clear()
+        with patch.object(bot, "_http_fetch", side_effect=[page_ok, b"{}", b"{}"]):
+            bot._get_video_chapters(self._info(), lookup_comments=True)
+        self.assertTrue(bot._comment_chapters_cached(f"https://www.youtube.com/watch?v={VID}")[0])
 
     @unittest.skipUnless(NEW, "NEW-ONLY")
     def test_found_tracklist_is_reused_by_later_calls_without_a_lookup(self):

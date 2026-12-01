@@ -480,12 +480,15 @@ def _extract_chapters_from_comments(video_url_or_id: str, total_duration: int = 
 
         api_key_m = re.search(r"\"INNERTUBE_API_KEY\"\s*:\s*\"([^\"]+)\"", html)
         if not api_key_m:
+            _comment_lookup_state.failed = True  # a consent or bot-check page, not "no comments"
             return []
         api_key = api_key_m.group(1)
         tokens = re.findall(r"\"token\"\s*:\s*\"([^\"]+)\"", html)
 
+        answered = 0
         for t in tokens[:6]:
             if time.monotonic() - started > COMMENT_LOOKUP_DEADLINE:
+                _comment_lookup_state.failed = True
                 break
             post_data = {
                 "context": {"client": {"clientName": "WEB", "clientVersion": "2.20240101.01.00", "hl": "en", "gl": "US"}},
@@ -498,6 +501,7 @@ def _extract_chapters_from_comments(video_url_or_id: str, total_duration: int = 
                                   headers={"Content-Type": "application/json", "Cookie": "SOCS=CAISEwgDEgk1Njk1NzU0MDQaAmVuIAEaBgiAk67UBg"}
                                   ).decode("utf-8", errors="replace")
 
+                answered += 1
                 if "00:00" in res or "0:00" in res:
                     comment_texts = []
                     for c_match in re.finditer(r"\"content\":\s*\"([^\"]+)\"", res):
@@ -512,6 +516,8 @@ def _extract_chapters_from_comments(video_url_or_id: str, total_duration: int = 
                             return chapters
             except Exception as e:
                 logger.debug(f"Error checking comment token: {e}")
+        if tokens and not answered:
+            _comment_lookup_state.failed = True  # every request failed: unknown, not "nothing found"
     except Exception as e:
         logger.debug(f"Could not extract chapters from YouTube comments for {video_url}: {e}")
 

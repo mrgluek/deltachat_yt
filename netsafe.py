@@ -21,6 +21,7 @@ import http.client
 import ipaddress
 import logging
 import os
+import re
 import selectors
 import socket
 import socketserver
@@ -620,6 +621,7 @@ def _check_port(port: int) -> int:
 
 
 MAX_PROXY_REQUEST_BODY = 8 * 1024 * 1024
+RESPONSE_HEAD_DEADLINE = 30.0
 _HOP_HEADERS = ("proxy-connection", "connection", "proxy-authorization", "keep-alive")
 
 
@@ -669,6 +671,9 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
                     remote = self._forward_plain(client, method, host, port, path, lines[1:], leftover)
                     if remote is not None:
                         self._relay_one_response(client, remote)
+            except DnsBusy as e:
+                logger.warning(f"Proxy: DNS busy for {target[:200]}")
+                client.sendall(b"HTTP/1.1 503 Busy\r\nConnection: close\r\n\r\n")
             except BlockedAddressError as e:
                 srv.blocked += 1
                 logger.warning(f"Proxy blocked {target[:200]}: {e}")
@@ -751,21 +756,34 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
         proxy (the destination of a request is validated only once, when it is opened)."""
         srv = self.server
         body_len = 0
+        seen_length = False
+        self._upgrade = False
+
+        def reject(code=b"400 Bad Request"):
+            client.sendall(b"HTTP/1.1 " + code + b"\r\nConnection: close\r\n\r\n")
+            return None
+        # Strict parsing: the request is forwarded as we understood it, so anything another parser could
+        # read differently (folded or malformed lines, duplicate or odd lengths, chunked bodies) is refused.
         for ln in header_lines:
-            name, _, value = ln.partition(":")
-            name = name.strip().lower()
-            if name == "transfer-encoding" or name == "expect":
-                client.sendall(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
-                return None
+            if not ln or ln[0] in " \t" or any(c in ln for c in "\r\n\0") or ":" not in ln:
+                return reject()
+            raw_name, _, value = ln.partition(":")
+            if raw_name != raw_name.strip() or not raw_name:
+                return reject()
+            name = raw_name.lower()
+            if name in ("transfer-encoding", "expect"):
+                return reject()
+            if name == "upgrade":
+                self._upgrade = True
             if name == "content-length":
-                try:
-                    body_len = int(value.strip())
-                except ValueError:
-                    body_len = -1
-                if not 0 <= body_len <= MAX_PROXY_REQUEST_BODY:
-                    client.sendall(b"HTTP/1.1 413 Payload Too Large\r\nConnection: close\r\n\r\n")
-                    return None
+                if seen_length or not re.fullmatch(r"[0-9]{1,10}", value.strip()):
+                    return reject()
+                seen_length = True
+                body_len = int(value.strip())
+                if body_len > MAX_PROXY_REQUEST_BODY:
+                    return reject(b"413 Payload Too Large")
         addrs = resolve_public(host, port)
+        host_header = (f"[{host}]" if ":" in host else host) + ("" if port == 80 else f":{port}")
         if srv.upstream is not None and srv.upstream[0] == "http":
             srv.connections += 1
             ip = sorted(addrs, key=lambda a: a[0] == socket.AF_INET6)[0][1]
@@ -778,9 +796,9 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
             req_target = path
             extra = ""
         try:
-            out = [f"{method} {req_target} HTTP/1.1"]
+            out = [f"{method} {req_target} HTTP/1.1", f"Host: {host_header}"]  # the validated host, not the client's claim
             for ln in header_lines:
-                if ln.split(":", 1)[0].strip().lower() in _HOP_HEADERS:
+                if ln.split(":", 1)[0].lower() in _HOP_HEADERS + ("host",):
                     continue
                 out.append(ln)
             out.append("Connection: close")
@@ -803,39 +821,53 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
             raise
 
     def _relay_one_response(self, client, remote):
-        """Relay the origin's answer, marked `Connection: close`, then end: one request per connection."""
-        srv = self.server
-        remote.settimeout(30)
+        """Relay the origin's answer, marked `Connection: close`, then end: one request per connection.
+
+        The whole head phase (interim answers included) has one deadline, so an origin that drips a byte
+        every few seconds cannot hold the handler and its slot."""
+        deadline = time.monotonic() + RESPONSE_HEAD_DEADLINE
+        buf = b""
+        interim = 0
         while True:
-            buf = b""
             while b"\r\n\r\n" not in buf:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise OSError("origin took too long to send its response head")
+                remote.settimeout(left)
                 d = remote.recv(8192)
                 if not d:
                     raise OSError("origin closed before answering")
                 buf += d
                 if len(buf) > 65536:
                     raise OSError("response head too large")
-            head, _, rest = buf.partition(b"\r\n\r\n")
+            head, _, buf = buf.partition(b"\r\n\r\n")
             lines = head.decode("latin-1").split("\r\n")
             status = lines[0].split(" ")
             code = int(status[1]) if len(status) > 1 and status[1].isdigit() else 0
-            kept = [ln for ln in lines[1:] if ln.split(":", 1)[0].strip().lower() not in _HOP_HEADERS]
             if code == 101:
-                client.sendall("\r\n".join([lines[0]] + lines[1:]).encode("latin-1") + b"\r\n\r\n" + rest)
+                if not self._upgrade or (self.server.upstream is not None and self.server.upstream[0] == "http"):
+                    raise OSError("unexpected protocol switch")
+                client.sendall("\r\n".join(lines).encode("latin-1") + b"\r\n\r\n" + buf)
                 return self._pump(client, remote)  # a protocol switch the client asked for: plain relay
+            kept = [ln for ln in lines[1:] if ln.split(":", 1)[0].strip().lower() not in _HOP_HEADERS]
             kept.append("Connection: close")
-            client.sendall("\r\n".join([lines[0]] + kept).encode("latin-1") + b"\r\n\r\n" + rest)
+            client.sendall("\r\n".join([lines[0]] + kept).encode("latin-1") + b"\r\n\r\n")
             if 100 <= code < 200:
-                continue  # interim answer: the real one follows
+                interim += 1
+                if interim > 5:
+                    raise OSError("too many interim responses")
+                continue  # the real answer follows; whatever is already in buf is its head
             break
+        if buf:
+            client.sendall(buf)
         self._pump(client, remote, discard_client_data=True)
 
     def _pump(self, a, b, discard_client_data=False):
         """Copy bytes both ways until either side closes, it goes idle, or a limit is reached. With
         discard_client_data, bytes from the client (a) are dropped: only its closing is noticed."""
         srv = self.server
-        a.settimeout(None)
-        b.settimeout(None)
+        a.settimeout(srv.idle_timeout)  # a peer that stops reading cannot block sendall past the idle limit
+        b.settimeout(srv.idle_timeout)
         started = time.monotonic()
         moved = 0
         sel = selectors.DefaultSelector()  # no fd-number limit, unlike select.select
