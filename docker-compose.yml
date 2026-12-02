@@ -56,7 +56,7 @@ services:
     # Each thread counts as a process here (rpc server, yt-dlp, ffmpeg, deno). Measured peak with 5 real
     # yt-dlp runs (video, audio, section; ffmpeg and deno included) in a 2-CPU container: 59. 512 leaves
     # plenty of room for the rpc server and command threads and still stops a fork bomb. It is set as
-    # deploy.resources.limits.pids below: Compose 5.7 rejects pids_limit next to it.
+    # deploy.resources.limits.pids below: Compose 5.7 rejects the service-level form next to it.
     deploy:
       resources:
         limits:
