@@ -24,6 +24,11 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
+      - name: Check compose file
+        run: |
+          cp .env.example .env
+          docker compose -f docker-compose.yml config -q
+
       - name: Run unit tests
         run: |
           # faulthandler prints every thread's stack and stops the job if the suite hangs

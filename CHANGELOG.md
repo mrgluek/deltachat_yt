@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.13.1] - 2026-12-02
+
+Hotfix: the compose file is accepted by Docker Compose v5.7 again.
+
+### Fixed
+- **`docker compose` failed on Compose v5.7.0**: 1.13.0 set `pids_limit: 512` on the service while `deploy.resources.limits` was also present, and Compose v5.7 rejects that with `can't set distinct values on 'pids_limit' and 'deploy.resources.limits.pids': invalid compose project`, so `update.sh` could not start the new version. The limit is now `pids: 512` under `deploy.resources.limits`; the value (512) and every other limit are unchanged.
+
+### Added
+- **CI check**: the test workflow runs `docker compose -f docker-compose.yml config -q`, so a compose file that Compose cannot parse fails the pull request.
+
 ## [1.13.0] - 2026-12-01
 
 Fixes all 15 findings of the 2026-11-30 security and load audit of v1.12.2 (H1-H3, M1-M8, L1-L4).
