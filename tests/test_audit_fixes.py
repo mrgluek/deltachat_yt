@@ -816,7 +816,8 @@ class TestL1ContainerHardening(unittest.TestCase):
         compose = _read("docker-compose.yml")
         self.assertIn("cap_drop:\n      - ALL", compose)
         self.assertIn("no-new-privileges:true", compose)
-        self.assertRegex(compose, r"pids_limit: \d+")
+        self.assertRegex(compose, r"pids: \d+")
+        self.assertNotIn("pids_limit", compose)
         self.assertIn("/home/bot/.config/ytbot", compose)
         self.assertNotIn("/root/", compose)
 
