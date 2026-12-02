@@ -255,8 +255,8 @@ class TestChapterSlicing(unittest.IsolatedAsyncioTestCase):
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
 
-    @patch('urllib.request.urlopen')
-    def test_extract_chapters_from_comments(self, mock_urlopen):
+    @patch('bot._http_fetch')
+    def test_extract_chapters_from_comments(self, mock_fetch):
         """Test extracting tracklist chapters from YouTube comment response."""
         mock_html = """
         <script>var ytcfg = {}; var a = {"INNERTUBE_API_KEY": "AIzaFakeKey"};</script>
@@ -267,16 +267,8 @@ class TestChapterSlicing(unittest.IsolatedAsyncioTestCase):
                 "content": "00:00 1. Mamy Jeszcze Jedno Miejsce\n01:52 2. Trzy Doby Na Orbicie\n06:22 3. Planeta Radio"
             }
         })
-
-        mock_resp1 = MagicMock()
-        mock_resp1.read.return_value = mock_html.encode("utf-8")
-        mock_resp1.__enter__.return_value = mock_resp1
-
-        mock_resp2 = MagicMock()
-        mock_resp2.read.return_value = mock_comment_json.encode("utf-8")
-        mock_resp2.__enter__.return_value = mock_resp2
-
-        mock_urlopen.side_effect = [mock_resp1, mock_resp2]
+        mock_fetch.side_effect = [mock_html.encode("utf-8"), mock_comment_json.encode("utf-8")]
+        bot._comment_chapters_mem.clear()
 
         info = {
             "title": "Kosmobotanika Album",
@@ -285,7 +277,7 @@ class TestChapterSlicing(unittest.IsolatedAsyncioTestCase):
             "original_url": "https://www.youtube.com/watch?v=gZUPDL3RBYs&lc=UgzxnXZ3iyMYGBcmJlN4AaABAg"
         }
 
-        chapters = bot._get_video_chapters(info, "https://www.youtube.com/watch?v=gZUPDL3RBYs&lc=UgzxnXZ3iyMYGBcmJlN4AaABAg")
+        chapters = bot._get_video_chapters(info, "https://www.youtube.com/watch?v=gZUPDL3RBYs&lc=UgzxnXZ3iyMYGBcmJlN4AaABAg", lookup_comments=True)
         self.assertEqual(len(chapters), 3)
         self.assertEqual(chapters[0]["title"], "Mamy Jeszcze Jedno Miejsce")
         self.assertEqual(chapters[0]["start_time"], 0)

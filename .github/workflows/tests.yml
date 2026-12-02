@@ -9,6 +9,7 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - uses: actions/checkout@v4
@@ -25,4 +26,5 @@ jobs:
 
       - name: Run unit tests
         run: |
-          python -X faulthandler -m unittest discover -s tests -p "test_*.py" -v
+          # faulthandler prints every thread's stack and stops the job if the suite hangs
+          python -X faulthandler -c "import faulthandler, unittest; faulthandler.dump_traceback_later(600, exit=True); unittest.main(module=None, argv=['unittest', 'discover', '-s', 'tests', '-p', 'test_*.py', '-v'])"

@@ -10,3 +10,7 @@ services:
     volumes:
       # Mount your host Navidrome music directory to /music inside the container
       - /path/to/your/navidrome/music:/music
+
+# The bot runs as BOT_UID (default 10001), not root. For /ytms it must be allowed to write into the
+# music folder: either `chown -R 10001 /path/to/your/navidrome/music`, or set BOT_UID in .env to the
+# uid that owns the folder (the entrypoint only changes ./data, never this mount).

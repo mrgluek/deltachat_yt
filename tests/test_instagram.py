@@ -84,7 +84,7 @@ class TestInstagramHandling(unittest.TestCase):
             {"use_cookies": False, "proxy": None, "desc": "default proxy without cookies"},
             {"use_cookies": False, "proxy": "http://backup", "desc": "backup proxy"},
         ]
-        async def fake_fetch(vid, use_cookies=True, custom_proxy=None):
+        async def fake_fetch(vid, use_cookies=True, custom_proxy=None, **kw):
             return None, "ERROR: [Instagram] test: There is no video in this post"
         mock_fetch.side_effect = fake_fetch
 
@@ -106,7 +106,7 @@ class TestInstagramHandling(unittest.TestCase):
     @patch("bot._fetch_video_info_with_fallback")
     def test_handle_link_info_clears_reaction_on_photo_post(self, mock_fetch, mock_react, mock_send):
         """Verify _handle_link_info removes reaction and does not send error for photo posts."""
-        async def fake_fetch(vid):
+        async def fake_fetch(vid, **kw):
             return None, "Instagram error: There is no video in this post.", 0
         mock_fetch.side_effect = fake_fetch
 

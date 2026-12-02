@@ -313,7 +313,9 @@ class TestNavidromeIntegration(unittest.TestCase):
         mock_event.msg.from_id = 303
         mock_event.msg.is_bot = False
 
-        bot.stats_command(mock_bot, 1, mock_event)
+        bot._status_cache.clear()
+        with patch("bot._spawn", side_effect=lambda fn, *a: fn(*a)):
+            bot.stats_command(mock_bot, 1, mock_event)
         mock_send.assert_called_once()
         sent_reply = mock_send.call_args[0][3]
         self.assertIn("Navidrome:", sent_reply)

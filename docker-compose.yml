@@ -11,22 +11,52 @@ services:
         max-file: "3"
     volumes:
       - ./data:/app/data
-      - ./data/ytbot:/root/.config/ytbot
+      - ./data/ytbot:/home/bot/.config/ytbot
     environment:
       - DC_DB_DIR=/app/data
       - DB_PATH=/app/data/ytbot.db
+      - BOT_UID=${BOT_UID:-10001}
+      - BOT_GID=${BOT_GID:-}
       - ALLOWED_BOT_EMAILS=${ALLOWED_BOT_EMAILS:-}
+      - DISPLAY_NAME=${DISPLAY_NAME:-}
+      - STATUS_TEXT=${STATUS_TEXT:-}
       - PROXY=${PROXY:-}
       - YANDEX_PROXY=${YANDEX_PROXY:-}
       - RU_PROXY=${RU_PROXY:-}
       - YANDEX_TOKEN=${YANDEX_TOKEN:-}
       - BACKUP_PROXY=${BACKUP_PROXY:-}
+      - MAX_CONCURRENT_YTDLP=${MAX_CONCURRENT_YTDLP:-5}
+      - BLOCKED_NETS=${BLOCKED_NETS:-}
       - NAVIDROME_URL=${NAVIDROME_URL:-}
       - NAVIDROME_USER=${NAVIDROME_USER:-}
       - NAVIDROME_PASSWORD=${NAVIDROME_PASSWORD:-}
       - NAVIDROME_TOKEN=${NAVIDROME_TOKEN:-}
       - NAVIDROME_SALT=${NAVIDROME_SALT:-}
       - NAVIDROME_MUSIC_DIR=${NAVIDROME_MUSIC_DIR:-/music}
+      - SUBSONIC_URL=${SUBSONIC_URL:-}
+      - SUBSONIC_USER=${SUBSONIC_USER:-}
+      - SUBSONIC_PASSWORD=${SUBSONIC_PASSWORD:-}
+      - SUBSONIC_TOKEN=${SUBSONIC_TOKEN:-}
+      - SUBSONIC_SALT=${SUBSONIC_SALT:-}
+      - MUSIC_DIR=${MUSIC_DIR:-}
+      - DENO_PATH=${DENO_PATH:-}
+    # The entrypoint starts as root with only the capabilities it needs to give the data directories to
+    # BOT_UID (also when they belonged to another uid before) and drop to that user; setpriv then removes
+    # every capability, so the bot itself runs with none and has no way to gain any.
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - SETUID
+      - SETGID
+      - SETPCAP
+    security_opt:
+      - no-new-privileges:true
+    # Each thread counts as a process here (rpc server, yt-dlp, ffmpeg, deno). Measured peak with 5 real
+    # yt-dlp runs (video, audio, section; ffmpeg and deno included) in a 2-CPU container: 59. 512 leaves
+    # plenty of room for the rpc server and command threads and still stops a fork bomb.
+    pids_limit: 512
     deploy:
       resources:
         limits:

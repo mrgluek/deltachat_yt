@@ -26,8 +26,10 @@ A simple Delta Chat bot that downloads YouTube videos and audio via `yt-dlp`. De
   - Maximum video duration: 30 minutes.
   - Maximum audio duration: 60 minutes.
   - Maximum file size: **50 MB** (safe for email delivery after Base64 encoding).
-  - Rate limiting: 1 request per minute (admin exempt).
-  - Global download queue: Max 5 concurrent downloads.
+  - Rate limiting: 1 download per minute per user (admin exempt); link info (the preview sent when someone pastes a link): 5 per minute per user and 10 per minute per chat. The same link shown again in the same chat within 10 minutes is sent without the thumbnail.
+  - Global queue: at most 5 `yt-dlp` runs at the same time (downloads and link previews together, `MAX_CONCURRENT_YTDLP`), at most 4 local `ffmpeg` runs, 12 link-preview threads. A timed-out run is killed together with its `ffmpeg` and `deno` children.
+  - Size caps beyond the 50 MB result: audio sources over 150 MB (cut-from-recording sources over 300 MB and 4 hours) are refused, and a download whose temporary directory grows past its cap is killed even when the server never announced a size.
+  - Network guard: every address the bot or `yt-dlp` connects to (thumbnails, cover art, comment lookups, and each request, redirect and segment of a download) is resolved once, checked against private, loopback, link-local, carrier-grade NAT and Docker ranges (IPv4 and IPv6, including IPv4-mapped forms), and the connection is made to the checked address. A name that does not resolve is refused; only ports 80, 443 and 1024-65535 are reachable. TLS certificates are always verified. `ffmpeg` as started by `yt-dlp` is a wrapper (`ytguard/ffmpeg`) that refuses every network input except `http(s)` (no `rtsp://`, `tcp://`, `rtmp://`, ...) and accepts only ordinary media containers from the network; a source in an exotic container fails the section download (the bot then falls back to downloading the whole file and cutting it locally). As a second line of defence outside the container, block the Docker host and your internal networks in the firewall for this container (a `DOCKER-USER` rule or an egress-filtered network) and list the host's own public addresses in `BLOCKED_NETS`.
   - Handler-specific debouncing: Prevents race conditions and duplicate sends.
   - Smart Caching: Files are kept for 24 hours (max 2 GB) using safe MD5 hashes for URLs.
   - Anti-Spam: Prevents sending the same video to the same chat more than once every 10 minutes.
@@ -86,11 +88,10 @@ A plain `/help` sent in a group chat is answered in a private 1:1 chat with the 
    docker compose run --rm yt_bot python bot.py init DCACCOUNT:server.tld
    ```
 
-   Set the admin's email address and cryptographic fingerprint on the server, or do it later in the bot chat with `/initadmin` (step 6):
+   Set the admin's cryptographic fingerprint (and, for display, the email address) on the server, or do it later in the bot chat with `/initadmin` (step 6). The admin is recognised by key only; an address alone does not make anyone admin, and `--email` is refused until a fingerprint is stored:
 
    ```bash
-   docker compose run --rm yt_bot python set_admin.py --email admin@yourdomain.com
-   docker compose run --rm yt_bot python set_admin.py --fingerprint 1234ABCD1234ABCD1234ABCD1234ABCD1234ABCD
+   docker compose run --rm yt_bot python set_admin.py --fingerprint 1234ABCD1234ABCD1234ABCD1234ABCD1234ABCD --email admin@yourdomain.com
    ```
 
 4. Start the bot:
@@ -110,6 +111,15 @@ A plain `/help` sent in a group chat is answered in a private 1:1 chat with the 
 
 7. Updates:
    Run `./update.sh` (e.g. from cron) to deploy the newest release: the highest `vX.Y.Z` tag, from GitHub or, when GitHub is unreachable, from the Forgejo mirror; `-f` rebuilds the container without changes. Commits on `main` that are not released yet are not deployed. In `.env.local`, `UPDATE_REF=v1.10.1` stays on that release (to roll back; remove it to follow new releases again), `UPDATE_REF=main` follows the branch, and `MONITOR_URL` pings a healthcheck on start, success and failure. Pushing a `vX.Y.Z` tag publishes the GitHub release with that version's `CHANGELOG.md` section.
+
+### Container user and permissions
+
+The bot runs as an unprivileged user (uid 10001 by default), with all Linux capabilities dropped, `no-new-privileges` and a process limit. `docker-entrypoint.sh` starts as root only to give `./data` (and the account directory `./data/ytbot`) to that user once and then drops privileges; later starts change nothing. The account directory is now mounted at `/home/bot/.config/ytbot` (it was `/root/.config/ytbot`); the host path `./data/ytbot` is unchanged.
+
+- `BOT_UID` / `BOT_GID` in `.env` choose another uid. If the bot writes into a Navidrome music folder (`/ytms`), the bot user needs write access there: the entrypoint does not touch that folder, so either `chown` it to the bot uid or set `BOT_UID` to its owner.
+- `BOT_UID=0` runs the bot as root as before (capabilities stay dropped).
+- Deno is installed from a pinned release with a SHA-256 check and `yt-dlp` is pinned in `requirements.txt`; bump both on purpose (the Dockerfile comment says how).
+- `.env` is not copied into the image (`.dockerignore`).
 
 ### Releasing
 
@@ -156,7 +166,7 @@ You can verify if the bot successfully logs in and has an active Yandex Plus sub
 ### 4. Proxy Configuration (Bypass Geoblocking)
 Since Yandex Music, Rutube, VK Video, and other Russian services are often geoblocked or throttled outside Russia/CIS (or when accessed from foreign datacenter IPs), you can configure dedicated routing for Russian services while keeping international services (YouTube, Instagram, etc.) fast or routed through a residential backup.
 
-You can configure proxies in a `.env` file in the project directory:
+You can configure proxies in a `.env` file in the project directory (`http://` or `socks5://` URLs). The bot starts a small filtering proxy inside the container and points `yt-dlp` and `ffmpeg` at it; it validates every destination (public addresses only) and passes allowed connections on to the proxy configured here, telling it the checked IP address instead of the name. So the name is resolved by the bot, not by your proxy.
 ```env
 # Global proxy for all downloads (YouTube, SoundCloud, etc.)
 PROXY=socks5://user:password@ip:port
@@ -244,14 +254,22 @@ docker compose up -d
 | `STATUS_TEXT` | Custom bio/status description for the Delta Chat bot profile. | `I download YouTube videos and audio. Send /help for commands.` |
 | `PROXY` | HTTP/SOCKS proxy for media downloads. | *(empty)* |
 | `RU_PROXY` | Proxy for Russian platforms (VK, Rutube, Yandex, etc.). | *(empty)* |
+| `YANDEX_PROXY` | Proxy for Yandex Music (takes precedence over `RU_PROXY`). | *(empty)* |
+| `BACKUP_PROXY` | Fallback proxy if the primary connection or cookies fail. | *(empty)* |
 | `YANDEX_TOKEN` | Token for high-quality Yandex Music tracks. | *(empty)* |
+| `MAX_CONCURRENT_YTDLP` | `yt-dlp` runs at the same time (downloads and link previews). | `5` |
+| `BOT_UID` / `BOT_GID` | User the container runs the bot as (see "Container user and permissions"). | `10001` / same as uid |
+| `BLOCKED_NETS` | Extra addresses or networks the bot must never connect to: the host's own public IPs, other services reachable from the container (comma-separated). Private, loopback, link-local, CGNAT and Docker ranges are always blocked. | *(empty)* |
+| `DENO_PATH` | Path of the `deno` binary for `yt-dlp` challenges. | `/usr/local/bin/deno` |
+
+`.env.example` lists every setting; `docker-compose.yml` passes exactly the variables in its `environment:` list, so a new setting must be added there too (a test checks this).
 
 ## Admin Management
 
 You can also manage the administrator via the CLI:
 
 ```bash
-docker compose exec yt_bot python set_admin.py --email your@email.com
+docker compose exec yt_bot python set_admin.py --fingerprint YOUR_40_HEX_FINGERPRINT --email your@email.com
 ```
 
 ## Support
