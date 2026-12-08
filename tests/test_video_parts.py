@@ -137,6 +137,9 @@ class TestVideoPartsMessages(unittest.IsolatedAsyncioTestCase):
 class TestRangeLinkMenu(unittest.TestCase):
 
     def setUp(self):
+        p = patch('bot._is_private_chat', return_value=True)  # the save buttons need a private chat
+        p.start()
+        self.addCleanup(p.stop)
         self.test_db = "test_range_menu_ytbot.db"
         database.DB_PATH = self.test_db
         database.init_db()

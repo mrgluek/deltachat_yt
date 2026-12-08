@@ -38,6 +38,9 @@ import bot
 class TestChapterSlicing(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self):
+        p = patch('bot._is_private_chat', return_value=True)  # the save buttons need a private chat
+        p.start()
+        self.addCleanup(p.stop)
         self.test_db = "test_chapters_ytbot.db"
         database.DB_PATH = self.test_db
         database.init_db()
@@ -219,7 +222,7 @@ class TestChapterSlicing(unittest.IsolatedAsyncioTestCase):
             caption = mock_send.call_args[0][3]
             self.assertIn("煙霞 - Smoky Haze [00:00-04:39]", caption)
             self.assertIn("Next track: 珈琲 - Black Coffee (04:39-08:03): /ytm_KtflOe5C7RM_279_483", caption)
-            self.assertIn("Save to Navidrome: /ytms_KtflOe5C7RM_279_483", caption)
+            self.assertIn("Save to Navidrome /ytms_KtflOe5C7RM_279_483", caption)
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
 

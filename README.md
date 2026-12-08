@@ -45,7 +45,7 @@ A simple Delta Chat bot that downloads YouTube videos and audio via `yt-dlp`. De
 - `/ytms <url>` - Save audio to Navidrome library via Subsonic API (Admin only).
 - `/ytms_<video_id>` - Save audio to Navidrome by ID (Admin only).
 - `/yts <url>` - Save the video to the Jellyfin library (Admin only).
-- `/yts_<video_id>` - Save the video to Jellyfin by ID (Admin only). The listings of a link show a `💾 /yts_<id>` button next to `/ytms_` for the admin.
+- `/yts_<video_id>` - Save the video to Jellyfin by ID (Admin only). In a link's listing the admin sees a second line with `Save to Jellyfin /yts_<id>` and `Save to Navidrome /ytms_<id>`, only in a private 1:1 chat.
 - `/stats` - View bot usage statistics, disk space, and service status diagnostics for YouTube, Yandex Music, and Navidrome (Admin only).
 - `/help` - Show help message.
 - `/initadmin` - Claim bot ownership (first time setup).
