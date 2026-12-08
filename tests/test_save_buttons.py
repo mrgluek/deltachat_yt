@@ -1,5 +1,7 @@
 """The save buttons (/yts, /ytms) are a second line, only for the admin in a private 1:1 chat.
 Messages and chat info are real deltachat2 types; only the admin check is patched."""
+import os
+import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
@@ -17,6 +19,14 @@ def msg():
 
 
 class SaveButtons(unittest.TestCase):
+    def setUp(self):
+        self.db = tempfile.mktemp(prefix="sb_db_", suffix=".db")
+        p = patch.object(database, "DB_PATH", self.db)
+        p.start()
+        self.addCleanup(p.stop)
+        database.init_db()
+        self.addCleanup(lambda: [os.path.exists(self.db + x) and os.remove(self.db + x) for x in ("", "-wal", "-shm")])
+
     def render(self, info, *, admin=True, chat=SINGLE, video_id=VID):
         rpc_bot = MagicMock()
         rpc_bot.rpc.get_basic_chat_info.return_value = chat
@@ -74,7 +84,7 @@ class SaveButtons(unittest.TestCase):
         self.assertNotIn("💾", send.call_args[0][3])
 
     def test_download_caption_next_track_save_line_follows_the_same_rule(self):
-        import asyncio, os, tempfile
+        import asyncio
         info = {"title": "Mix", "duration": 900, "chapters": [
             {"start_time": 0.0, "end_time": 300.0, "title": "A"}, {"start_time": 300.0, "end_time": 900.0, "title": "B"}]}
         tmp = tempfile.mkdtemp(prefix="sb_")
