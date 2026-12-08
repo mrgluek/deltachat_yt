@@ -32,7 +32,7 @@ import transports_view
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("yt_bot")
 
-VERSION = "1.14.0"
+VERSION = "1.14.1"
 # Attachments over 64 KB are not downloaded automatically. Not 1 byte: the core then also defers
 # every plain text message (commands, links) to a one-by-one "download later", which delays replies.
 DOWNLOAD_LIMIT = 65536
@@ -3421,16 +3421,24 @@ def _jellyfin_open(req: urllib.request.Request, timeout: float):
     return opener.open(req, timeout=timeout)
 
 
+def _jellyfin_request(url: str, path: str, api_key: str | None, method: str = "GET") -> urllib.request.Request:
+    """The one place that builds a Jellyfin API request. Jellyfin 12.x answers 401 to `X-Emby-Token` and
+    to `?api_key=` and accepts the key as `Authorization: MediaBrowser Token="<key>"`. The key goes only
+    into this header: never into the URL, a log line or a chat message."""
+    headers = {"User-Agent": "DeltaChatYTBot/1.0"}
+    if api_key:
+        headers["Authorization"] = f'MediaBrowser Token="{api_key}"'
+    return urllib.request.Request(f"{url.rstrip('/')}{path}", data=b"" if method == "POST" else None,
+                                  method=method, headers=headers)
+
+
 def _trigger_jellyfin_refresh(url: str, api_key: str | None) -> tuple[bool, str]:
-    """Ask Jellyfin to scan its libraries (POST /Library/Refresh). The API key is only sent in a
-    header and never logged or put into a message."""
+    """Ask Jellyfin to scan its libraries (POST /Library/Refresh, answers 204; admin key needed)."""
     if not url:
         return False, "Jellyfin URL is not configured (JELLYFIN_URL)"
     if not api_key:
         return False, "Jellyfin API key is not configured (JELLYFIN_API_KEY)"
-    req = urllib.request.Request(
-        f"{url.rstrip('/')}/Library/Refresh", data=b"", method="POST",
-        headers={"X-Emby-Token": api_key, "User-Agent": "DeltaChatYTBot/1.0"})
+    req = _jellyfin_request(url, "/Library/Refresh", api_key, "POST")
     try:
         with _jellyfin_open(req, 15) as resp:
             resp.read(1024)
@@ -3440,6 +3448,8 @@ def _trigger_jellyfin_refresh(url: str, api_key: str | None) -> tuple[bool, str]
     except urllib.error.HTTPError as e:
         e.close()
         if e.code in (401, 403):
+            logger.warning(f"Jellyfin answered HTTP {e.code} to POST /Library/Refresh sent with "
+                           f"'Authorization: MediaBrowser Token=\"<key>\"': check JELLYFIN_API_KEY (an admin key)")
             return False, f"Jellyfin rejected the API key (HTTP {e.code})"
         return False, f"Jellyfin answered HTTP {e.code}"
     except Exception as e:
@@ -3448,15 +3458,21 @@ def _trigger_jellyfin_refresh(url: str, api_key: str | None) -> tuple[bool, str]
 
 
 def _check_jellyfin_status() -> tuple[bool, str]:
-    """Jellyfin reachable (GET /System/Info/Public, no key needed) plus the free space of the media folder."""
+    """Jellyfin reachable and the API key accepted (GET /System/Info with the key; /System/Info/Public
+    when no key is set) plus the free space of the media folder."""
     url, api_key, media_dir = _get_jellyfin_config()
     if not url:
         return False, "Not configured (set JELLYFIN_URL, JELLYFIN_API_KEY, JELLYFIN_MEDIA_DIR)"
     try:
-        req = urllib.request.Request(f"{url.rstrip('/')}/System/Info/Public", headers={"User-Agent": "DeltaChatYTBot/1.0"})
+        req = _jellyfin_request(url, "/System/Info" if api_key else "/System/Info/Public", api_key)
         with _jellyfin_open(req, 10) as resp:
             data = json.loads(resp.read(STATUS_PAGE_MAX_BYTES).decode("utf-8"))
         version = data.get("Version") or "OK"
+    except urllib.error.HTTPError as e:
+        e.close()
+        if e.code in (401, 403):
+            return False, f"API key rejected (HTTP {e.code}): check JELLYFIN_API_KEY"
+        return False, f"Connection failed (HTTP {e.code})"
     except Exception as e:
         return False, f"Connection failed ({type(e).__name__})"
     if os.path.isdir(media_dir):

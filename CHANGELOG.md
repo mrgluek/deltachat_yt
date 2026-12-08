@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.14.1] - 2026-12-08
+
+Hotfix: the Jellyfin library scan after `/yts` works with Jellyfin 12.
+
+### Fixed
+- **"Jellyfin rejected the API key (HTTP 401)" after every save**: Jellyfin 12.4 answers 401 to the `X-Emby-Token` header (and to `?api_key=`) and accepts the key only as `Authorization: MediaBrowser Token="<key>"`. Every Jellyfin API call now builds its request in one helper that sends that header. The key still goes nowhere else: not into the URL, logs or chats. `POST /Library/Refresh` is unchanged (it is the library refresh endpoint of the Jellyfin API and answers 204).
+- **`/stats` and `/help` check the key**: the Jellyfin line now calls the authenticated `GET /System/Info` and says "API key rejected" for a wrong key (without a key it still uses `/System/Info/Public`). A rejected key is logged with the header format that was sent, never the key.
+
 ## [1.14.0] - 2026-12-08
 
 ### Added
