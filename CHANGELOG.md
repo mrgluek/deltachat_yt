@@ -12,6 +12,16 @@ All notable changes to this project will be documented in this file.
 - **`/stats` and `/help` show Jellyfin** (reachable, version, free space of the folder), cached for 5 minutes like the Navidrome line.
 - `.env.example`, `docker-compose.yml`, `docker-compose.override.yml.example` and the README got the Jellyfin settings, the `/jellyfin` mount, the bot-uid write permission and the Jellyfin library setup.
 
+### Fixed (audit of this release)
+- **`/yts` downloads fit the local proxy's per-connection caps**: the filtering proxy closed any connection after 15 min or 2 GiB, which a slow 1 h / 2 GB download can exceed. `/yts` now goes through a second proxy instance with caps of the download timeout (+60 s) and 2 x `YTS_MAX_BYTES`; chat downloads keep the old caps.
+- **No repeated hour-long downloads**: a size, duration, timeout or filter error ends the `/yts` instead of trying the next cookie/proxy configuration; the 403 retry with the mobile client starts in an empty directory (it used to get a fresh watchdog budget on top of the leftovers).
+- **One `/yts` at a time**: a second one is answered with "Another /yts is still running" instead of taking more yt-dlp slots, temp space and library space. The duplicate guard is one key per video for the whole bot (any URL form, any chat).
+- **Disk**: free space is also checked for the temporary directory before starting, and again (file size included) just before the copy into the library.
+- **Duration**: a video without a known duration is refused (it used to slip past the limit); the yt-dlp filter is now strict.
+- **Overwrite protection**: the "already in the library" check is repeated in the save step against the metadata of the finished download; `[` `]` are removed from the id in the file name (they broke the duplicate check); channel and title are cut to fit 255 bytes.
+- **Cleanup**: unfinished `.yts-*.part` files in the library are removed at startup; if the video cannot be placed, the .nfo/thumbnail/subtitles written for it are removed too. Thumbnail (5 MB), subtitle (2 MB each) and subtitle count (6) are capped. A folder created by a parallel save no longer fails the save; the temporary file is written through its open descriptor.
+- `/yts` ignores forwarded messages.
+
 ### Load
 One yt-dlp + ffmpeg job per `/yts` command, under the existing slot limit; no timer, no per-item loop. The status check is one HTTP request every 5 minutes at most, only when the admin asks for `/stats` or `/help`. Copying the finished file, the Jellyfin call and the free-space check run in worker threads, not on the event loop. The Jellyfin folder is read once per command (one directory listing to see whether the video is already there).
 

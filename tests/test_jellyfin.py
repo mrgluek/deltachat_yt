@@ -200,22 +200,87 @@ class Save(Base):
         self.assertIn("exceeds", err)
         self.assertEqual(os.listdir(self.media), [])
 
-    def test_failed_copy_leaves_no_partial_file(self):
+    def test_failed_video_placement_leaves_no_partial_file_and_no_sidecars(self):
         path = self.make_download()
-        real = shutil.copyfile
+        real = os.replace
 
         def boom(src, dst, *a, **k):
-            if src.endswith(".mp4"):
-                with open(dst, "wb") as f:
-                    f.write(b"half")
+            if str(dst).endswith(".mp4"):
                 raise OSError("disk full")
             return real(src, dst, *a, **k)
 
-        with patch("bot.shutil.copyfile", boom):
-            dest, _, err = bot._save_to_jellyfin(self.src, path, INFO, self.media, "dQw4w9WgXcQ")
+        with patch("bot.os.replace", boom):
+            dest, extras, err = bot._save_to_jellyfin(self.src, path, INFO, self.media, "dQw4w9WgXcQ")
         self.assertIsNone(dest)
         d = os.path.join(self.media, "Rick Astley", "2009")
-        self.assertFalse([n for n in os.listdir(d) if n.endswith((".mp4", ".part"))])
+        self.assertEqual(os.listdir(d), [])  # no .part, no orphaned nfo/thumb/subtitles
+
+    def test_existing_video_is_rechecked_with_the_downloaded_metadata(self):
+        path = self.make_download()
+        self.assertIsNone(bot._save_to_jellyfin(self.src, path, INFO, self.media, "dQw4w9WgXcQ")[2])
+        before = os.path.getmtime(os.path.join(self.media, "Rick Astley", "2009", "Never Gonna _Give_ You Up [dQw4w9WgXcQ].nfo"))
+        path = self.make_download(size=555)
+        dest, _, err = bot._save_to_jellyfin(self.src, path, dict(INFO, title="Swapped"), self.media, "dQw4w9WgXcQ")
+        self.assertIsNone(dest)
+        self.assertIn("not overwritten", err)
+        d = os.path.join(self.media, "Rick Astley", "2009")
+        self.assertEqual(os.path.getsize(os.path.join(d, "Never Gonna _Give_ You Up [dQw4w9WgXcQ].mp4")), 1000)
+        self.assertEqual(len(os.listdir(d)), 4)
+
+    def test_brackets_in_id_do_not_defeat_the_duplicate_check(self):
+        info = dict(INFO, id="ab[c]d")
+        d, stem = bot._yts_layout(info, "x", self.media)
+        self.assertEqual(stem[-6:], "[abcd]")
+        path = self.make_download()
+        dest, _, err = bot._save_to_jellyfin(self.src, path, info, self.media, "x")
+        self.assertIsNone(err)
+        self.assertEqual(bot._yts_existing(d, stem), dest)
+
+    def test_long_names_fit_255_bytes(self):
+        info = dict(INFO, title="Ж" * 100, channel="漢" * 100)
+        d, stem = bot._yts_layout(info, "x", self.media)
+        for part in [stem + ".en.srt"] + os.path.relpath(d, self.media).split(os.sep):
+            self.assertLessEqual(len(part.encode()), 255)
+        path = self.make_download()
+        self.assertIsNone(bot._save_to_jellyfin(self.src, path, info, self.media, "x")[2])
+
+    def test_sidecar_caps(self):
+        path = self.make_download(with_thumb=False, subs=())
+        with open(os.path.join(self.src, "dQw4w9WgXcQ.jpg"), "wb") as f:
+            f.write(b"x" * (bot.YTS_MAX_THUMB_BYTES + 1))
+        for i in range(10):
+            with open(os.path.join(self.src, f"dQw4w9WgXcQ.l{i:02d}.srt"), "w") as f:
+                f.write("x")
+        with open(os.path.join(self.src, "dQw4w9WgXcQ.zz.srt"), "wb") as f:
+            f.write(b"x" * (bot.YTS_MAX_SUB_BYTES + 1))
+        self.assertIsNone(bot._save_to_jellyfin(self.src, path, INFO, self.media, "x")[2])
+        names = os.listdir(os.path.join(self.media, "Rick Astley", "2009"))
+        self.assertFalse([n for n in names if n.endswith("-thumb.jpg")])
+        self.assertEqual(len([n for n in names if n.endswith(".srt")]), bot.YTS_MAX_SUBS)
+
+    def test_parallel_new_channel_dirs_do_not_fail(self):
+        real = os.mkdir
+
+        def racing(d, *a, **k):
+            real(d)  # somebody else created it first
+            raise FileExistsError(d)
+
+        path = self.make_download()
+        with patch("bot.os.mkdir", racing):
+            self.assertIsNone(bot._save_to_jellyfin(self.src, path, INFO, self.media, "x")[2])
+
+    def test_startup_sweep_removes_only_stale_part_files(self):
+        d = os.path.join(self.media, "Chan", "2024")
+        os.makedirs(d)
+        for n in (".yts-abc.part", "keep.mp4", ".other.part"):
+            open(os.path.join(d, n), "w").close()
+        outside = tempfile.mkdtemp(prefix="yts_out_")
+        self.addCleanup(shutil.rmtree, outside, True)
+        open(os.path.join(outside, ".yts-x.part"), "w").close()
+        os.symlink(outside, os.path.join(self.media, "Link"))
+        self.assertEqual(bot._clean_yts_leftovers(self.media), 1)
+        self.assertEqual(sorted(os.listdir(d)), [".other.part", "keep.mp4"])
+        self.assertEqual(os.listdir(outside), [".yts-x.part"])
 
 
 class Limits(Base):
@@ -232,7 +297,7 @@ class Limits(Base):
             path, info, err = asyncio.run(bot._download_video_library("dQw4w9WgXcQ", self.src))
         self.assertIsNone(err)
         cmd = seen["cmd"]
-        self.assertIn(f"duration<=?{bot.YTS_MAX_SECONDS} & !is_live", cmd)
+        self.assertIn(f"duration<={bot.YTS_MAX_SECONDS} & !is_live", cmd)
         self.assertEqual(cmd[cmd.index("--max-filesize") + 1], str(bot.YTS_MAX_BYTES))
         self.assertIn(f"height<={bot.YTS_MAX_HEIGHT}", cmd[cmd.index("-f") + 1])
         self.assertNotIn("height<=1080", cmd[cmd.index("-f") + 1])
@@ -241,6 +306,7 @@ class Limits(Base):
         self.assertGreater(bot.YTS_MAX_DIR_BYTES, 2 * bot.YTS_MAX_BYTES)
         self.assertGreater(bot.YTS_MAX_DIR_BYTES, bot.MAX_VIDEO_DIR_BYTES)  # not the 200 MB chat limit
         self.assertEqual(seen["kw"]["timeout"], bot.YTS_DOWNLOAD_TIMEOUT)
+        self.assertTrue(seen["kw"]["long_transfer"])
         self.assertGreater(bot.YTS_DOWNLOAD_TIMEOUT, bot.YTDLP_DOWNLOAD_TIMEOUT)
 
     def test_defaults_are_the_owners_limits(self):
@@ -258,6 +324,48 @@ class Limits(Base):
         self.assertIn("exceeds", err)
         _, _, err = asyncio.run(run(b"does not pass filter (duration<=?3600)"))
         self.assertIn("longer", err)
+
+    def test_long_transfer_uses_a_proxy_that_fits_one_hour_and_2gb(self):
+        import netsafe
+        seen = {}
+        real = netsafe.local_proxy_url
+
+        def spy(upstream, **kw):
+            seen.update(kw)
+            return real(upstream, **kw)
+
+        async def go():
+            async def fake_tool(*a, **k):
+                return 0, b"", b""
+            with patch("bot.netsafe.local_proxy_url", spy), patch("bot._run_tool", fake_tool):
+                await bot._run_ytdlp(["yt-dlp"], "https://youtu.be/x", active_proxy=None, use_cookies=False,
+                                     timeout=1, long_transfer=True)
+        asyncio.run(go())
+        self.assertGreaterEqual(seen["max_lifetime"], bot.YTS_DOWNLOAD_TIMEOUT)
+        self.assertGreaterEqual(seen["max_conn_bytes"], 2 * bot.YTS_MAX_BYTES)
+        long_url = real(None, max_lifetime=4000.0, max_conn_bytes=5 * 1024 ** 3)
+        self.assertNotEqual(long_url, real(None))  # the chat proxy keeps its small caps
+        proxies = {k: v for k, v in netsafe._proxies.items()}
+        chat = proxies[""]
+        self.assertEqual(chat.max_lifetime, 900.0)
+        longp = [v for k, v in proxies.items() if "caps:4000.0" in k][0]
+        self.assertEqual((longp.max_lifetime, longp.max_conn_bytes), (4000.0, 5 * 1024 ** 3))
+
+    def test_retry_after_403_starts_in_an_empty_directory(self):
+        calls = []
+
+        async def fake_run(cmd, url, **kw):
+            calls.append(sorted(os.listdir(self.src)))
+            if len(calls) == 1:
+                open(os.path.join(self.src, "dQw4w9WgXcQ.f137.mp4.part"), "wb").write(b"x" * 100)
+                return 1, b"", b"ERROR: HTTP Error 403: Forbidden"
+            open(os.path.join(self.src, "dQw4w9WgXcQ.mp4"), "wb").write(b"y")
+            return 0, json.dumps(INFO).encode(), b""
+
+        with patch("bot._run_ytdlp", fake_run):
+            path, _, err = asyncio.run(bot._download_video_library("dQw4w9WgXcQ", self.src))
+        self.assertIsNone(err)
+        self.assertEqual(calls, [[], []])
 
     def test_dir_too_large_kills_download(self):
         async def fake_run(cmd, url, **kw):
@@ -337,6 +445,116 @@ class Flow(Base):
         self.run_flow(info=dict(INFO, is_live=True))
         self.assertIn("Live streams", self.sent[-1])
         self.assertEqual(self.downloads, 0)
+
+    def run_flow_with_two_configs(self, download):
+        async def fetch(vid, *a, **k):
+            return dict(INFO), None, 0
+
+        configs = [{"use_cookies": True, "proxy": None, "desc": "a"}, {"use_cookies": False, "proxy": None, "desc": "b"}]
+        with patch("bot._get_fallback_configs", return_value=configs), \
+                patch("bot._fetch_video_info_with_fallback", fetch), \
+                patch("bot._download_video_library", download), \
+                patch("bot._trigger_jellyfin_refresh", return_value=(True, "ok")):
+            asyncio.run(bot._do_yts(MagicMock(), 1, self.msg, "dQw4w9WgXcQ"))
+
+    def test_terminal_errors_do_not_repeat_the_download(self):
+        for err in ("📦 Video exceeds the 2.0 GB limit", "⏱ Download timed out (60 min limit)",
+                    "⏱ Video is longer than 60 minutes or is a live stream", "⚠️ Video was filtered out"):
+            calls = []
+
+            async def download(vid, out, **k):
+                calls.append(k)
+                return None, None, err
+            self.run_flow_with_two_configs(download)
+            self.assertEqual(len(calls), 1, err)
+            self.assertIn(err.split(" ")[0], self.sent[-1])
+
+    def test_other_errors_still_try_the_next_configuration(self):
+        calls = []
+
+        async def download(vid, out, **k):
+            calls.append(k)
+            if len(calls) == 1:
+                return None, None, "yt-dlp error: Sign in to confirm"
+            return self.make_download_in(out), dict(INFO), None
+        self.run_flow_with_two_configs(download)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("Saved to Jellyfin library", self.sent[-1])
+
+    def test_only_one_yts_runs_at_a_time(self):
+        self.assertTrue(bot._yts_run_lock.acquire(blocking=False))
+        try:
+            self.run_flow()
+        finally:
+            bot._yts_run_lock.release()
+        self.assertEqual(self.downloads, 0)
+        self.assertIn("Another /yts is still running", self.sent[-1])
+        self.run_flow()  # the lock is free again, and a refused run did not leave a key behind
+        self.assertEqual(self.downloads, 1)
+        self.assertTrue(bot._yts_run_lock.acquire(blocking=False))
+        bot._yts_run_lock.release()
+
+    def test_lock_is_released_after_an_error(self):
+        async def fetch(*a, **k):
+            raise RuntimeError("boom")
+        with patch("bot._fetch_video_info_with_fallback", fetch):
+            asyncio.run(bot._do_yts(MagicMock(), 1, self.msg, "dQw4w9WgXcQ"))
+        self.assertTrue(bot._yts_run_lock.acquire(blocking=False))
+        bot._yts_run_lock.release()
+        self.assertFalse([k for k in bot._processing if k.startswith("yts_")])
+
+    def test_same_video_has_one_key_across_url_forms_and_chats(self):
+        keys = []
+        real_get = bot._get_base_video_id
+
+        async def fetch(vid, *a, **k):
+            keys.extend(k for k in bot._processing if k.startswith("yts_"))
+            return dict(INFO), None, 0
+
+        for form in ("dQw4w9WgXcQ", "https://youtu.be/dQw4w9WgXcQ?si=abc", "https://www.youtube.com/watch?v=dQw4w9WgXcQ&lc=1"):
+            with patch("bot._fetch_video_info_with_fallback", fetch):
+                asyncio.run(bot._do_yts(MagicMock(), 1, types.Message({"id": 6, "chatId": 99, "fromId": 100, "text": "x", "viewtype": "Text"}), form))
+        self.assertEqual(set(keys), {"yts_dQw4w9WgXcQ"})
+
+    def test_unknown_duration_is_refused(self):
+        for d in (None, 0):
+            self.run_flow(info=dict(INFO, duration=d))
+            self.assertIn("no known duration", self.sent[-1])
+        self.assertEqual(self.downloads, 0)
+
+    def test_low_temp_space_refuses(self):
+        def usage(path):
+            if os.path.realpath(path) == os.path.realpath(tempfile.gettempdir()):
+                return shutil._ntuple_diskusage(100 * 1024 ** 3, 98 * 1024 ** 3, 2 * 1024 ** 3)
+            return shutil._ntuple_diskusage(100 * 1024 ** 3, 10 * 1024 ** 3, 90 * 1024 ** 3)
+        with patch("bot.shutil.disk_usage", usage):
+            self.run_flow()
+        self.assertEqual(self.downloads, 0)
+        self.assertIn("working space", self.sent[-1])
+
+    def test_free_space_is_checked_again_before_the_copy(self):
+        calls = []
+
+        def usage(path):
+            calls.append(path)
+            # plenty before the download, nearly nothing once the file exists
+            free = 50 * 1024 ** 3 if len(calls) <= 2 else 10 * 1024 ** 3 + 100
+            return shutil._ntuple_diskusage(100 * 1024 ** 3, 0, free)
+        with patch("bot.shutil.disk_usage", usage):
+            self.run_flow()
+        self.assertEqual(self.downloads, 1)
+        self.assertIn("Not enough free disk space", self.sent[-1])
+        self.assertEqual(os.listdir(self.media), [])
+
+    def test_forwarded_message_is_refused(self):
+        msg = types.Message({"id": 8, "chatId": 10, "fromId": 100, "text": "/yts dQw4w9WgXcQ",
+                             "viewtype": "Text", "isForwarded": True})
+        event = types.NewMsgEvent(command="/yts", payload="dQw4w9WgXcQ", msg=msg)
+        with patch.object(bot, "dc_accid", 1), patch("bot._is_dc_admin", return_value=True), \
+                patch("bot._send") as send, patch("bot.threading.Thread") as thread:
+            bot.yts_command(MagicMock(), 1, event)
+        thread.assert_not_called()
+        self.assertIn("forwarded", send.call_args[0][3])
 
     def test_low_free_space_refuses(self):
         usage = shutil._ntuple_diskusage(100 * 1024 ** 3, 95 * 1024 ** 3, 5 * 1024 ** 3)
