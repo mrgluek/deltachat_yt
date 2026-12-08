@@ -959,17 +959,27 @@ _proxies: dict[str, SafeProxy] = {}
 _proxies_lock = threading.Lock()
 
 
-def local_proxy_url(upstream: str | None) -> str:
+def local_proxy_url(upstream: str | None, max_lifetime: float | None = None, max_conn_bytes: int | None = None) -> str:
     """URL of the process-wide filtering proxy for this upstream (started on first use).
+
+    max_lifetime / max_conn_bytes select a separate proxy with larger per-connection caps for long
+    transfers (the defaults are sized for chat downloads: 15 min, 2 GiB).
 
     Raises ValueError for an upstream scheme that cannot be chained: the caller must fail
     closed and never fall back to a direct, unfiltered connection.
     """
     key = upstream or ""
+    if max_lifetime is not None or max_conn_bytes is not None:
+        key += f"|caps:{max_lifetime}:{max_conn_bytes}"
     with _proxies_lock:
         proxy = _proxies.get(key)
         if proxy is None:
-            proxy = SafeProxy(upstream or None).start()
+            extra = {}
+            if max_lifetime is not None:
+                extra["max_lifetime"] = max_lifetime
+            if max_conn_bytes is not None:
+                extra["max_conn_bytes"] = max_conn_bytes
+            proxy = SafeProxy(upstream or None, **extra).start()
             _proxies[key] = proxy
         return proxy.url
 

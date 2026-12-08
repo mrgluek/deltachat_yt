@@ -39,6 +39,14 @@ services:
       - SUBSONIC_TOKEN=${SUBSONIC_TOKEN:-}
       - SUBSONIC_SALT=${SUBSONIC_SALT:-}
       - MUSIC_DIR=${MUSIC_DIR:-}
+      - JELLYFIN_URL=${JELLYFIN_URL:-}
+      - JELLYFIN_API_KEY=${JELLYFIN_API_KEY:-}
+      - JELLYFIN_MEDIA_DIR=${JELLYFIN_MEDIA_DIR:-/jellyfin}
+      - YTS_MAX_HEIGHT=${YTS_MAX_HEIGHT:-720}
+      - YTS_MAX_BYTES=${YTS_MAX_BYTES:-2147483648}
+      - YTS_MAX_SECONDS=${YTS_MAX_SECONDS:-3600}
+      - YTS_MIN_FREE_GB=${YTS_MIN_FREE_GB:-10}
+      - YTS_TIMEOUT_SECONDS=${YTS_TIMEOUT_SECONDS:-3600}
       - DENO_PATH=${DENO_PATH:-}
     # The entrypoint starts as root with only the capabilities it needs to give the data directories to
     # BOT_UID (also when they belonged to another uid before) and drop to that user; setpriv then removes
