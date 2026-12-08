@@ -78,8 +78,8 @@ class CommandHandler(Base):
         self.assertIn("Only the bot administrator", send.call_args[0][3])
 
     def test_url_and_id_forms(self):
-        for text in ("/yts https://youtu.be/dQw4w9WgXcQ", "/yts_dQw4w9WgXcQ", "/yts dQw4w9WgXcQ"):
-            send, thread = self.run_cmd(text, msg_id=hash(text) % 10000)
+        for n, text in enumerate(("/yts https://youtu.be/dQw4w9WgXcQ", "/yts_dQw4w9WgXcQ", "/yts dQw4w9WgXcQ")):
+            send, thread = self.run_cmd(text, msg_id=9001 + n)  # fixed ids: a repeated id counts as a duplicate message
             thread.assert_called_once()
             self.assertEqual(thread.call_args.kwargs["args"][3], "dQw4w9WgXcQ", text)
             thread.return_value.start.assert_called_once()
@@ -591,13 +591,21 @@ class Flow(Base):
 class FakeJellyfin(http.server.BaseHTTPRequestHandler):
     calls = []
     refresh_status = 204
+    seen_headers = []
+    KEY = "K3Y-real"
+
+    def authorized(self):
+        """Like Jellyfin 12.4: only `Authorization: MediaBrowser Token="<key>"` is accepted."""
+        FakeJellyfin.seen_headers.append(dict(self.headers.items()))
+        return self.headers.get("Authorization") == f'MediaBrowser Token="{FakeJellyfin.KEY}"'
 
     def log_message(self, *a):
         pass
 
     def do_POST(self):
-        FakeJellyfin.calls.append((self.path, self.headers.get("X-Emby-Token")))
-        self.send_response(FakeJellyfin.refresh_status)
+        ok = self.authorized()
+        FakeJellyfin.calls.append((self.path, self.headers.get("Authorization")))
+        self.send_response(FakeJellyfin.refresh_status if ok else 401)
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -605,6 +613,13 @@ class FakeJellyfin(http.server.BaseHTTPRequestHandler):
         if self.path == "/System/Info/Public":
             body = json.dumps({"ServerName": "jf", "Version": "10.10.0"}).encode()
             self.send_response(200)
+        elif self.path == "/System/Info":
+            if self.authorized():
+                body = json.dumps({"ServerName": "jf", "Version": "12.4.0"}).encode()
+                self.send_response(200)
+            else:
+                body = b""
+                self.send_response(401)
         elif self.path == "/redirect":
             self.send_response(302)
             self.send_header("Location", "http://127.0.0.1:1/x")
@@ -623,6 +638,7 @@ class JellyfinApi(Base):
     def setUp(self):
         super().setUp()
         FakeJellyfin.calls = []
+        FakeJellyfin.seen_headers = []
         FakeJellyfin.refresh_status = 204
         self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeJellyfin)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
@@ -630,19 +646,38 @@ class JellyfinApi(Base):
         self.addCleanup(self.srv.shutdown)
         self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
 
-    def test_refresh_sends_key_in_header(self):
-        ok, msg = bot._trigger_jellyfin_refresh(self.url + "/", "KEY")
+    def test_refresh_sends_key_as_mediabrowser_authorization(self):
+        ok, msg = bot._trigger_jellyfin_refresh(self.url + "/", FakeJellyfin.KEY)
         self.assertTrue(ok, msg)
-        self.assertEqual(FakeJellyfin.calls, [("/Library/Refresh", "KEY")])
+        self.assertEqual(FakeJellyfin.calls, [("/Library/Refresh", f'MediaBrowser Token="{FakeJellyfin.KEY}"')])
+        headers = FakeJellyfin.seen_headers[-1]
+        self.assertNotIn("X-Emby-Token", headers)  # Jellyfin 12.4 answers 401 to it
+
+    def test_request_object_has_exact_header_and_no_key_in_url(self):
+        req = bot._jellyfin_request("http://jf:8096/", "/Library/Refresh", "abc123", "POST")
+        self.assertEqual(req.get_method(), "POST")
+        self.assertEqual(req.full_url, "http://jf:8096/Library/Refresh")
+        self.assertEqual(req.get_header("Authorization"), 'MediaBrowser Token="abc123"')
+        self.assertIsNone(req.get_header("X-emby-token"))
+        self.assertNotIn("abc123", req.full_url)
+        get = bot._jellyfin_request("http://jf:8096", "/System/Info", None)
+        self.assertEqual(get.get_method(), "GET")
+        self.assertIsNone(get.get_header("Authorization"))
 
     def test_refresh_http_errors(self):
-        FakeJellyfin.refresh_status = 401
-        ok, msg = bot._trigger_jellyfin_refresh(self.url, "SECRETKEY123")
+        ok, msg = bot._trigger_jellyfin_refresh(self.url, "WRONGKEY123")  # the server answers 401
         self.assertFalse(ok)
-        self.assertIn("rejected the API key", msg)
-        self.assertNotIn("SECRETKEY123", msg)
+        self.assertIn("rejected the API key (HTTP 401)", msg)
+        self.assertNotIn("WRONGKEY123", msg)
         FakeJellyfin.refresh_status = 500
-        self.assertIn("HTTP 500", bot._trigger_jellyfin_refresh(self.url, "k")[1])
+        self.assertIn("HTTP 500", bot._trigger_jellyfin_refresh(self.url, FakeJellyfin.KEY)[1])
+
+    def test_401_log_names_the_header_format_but_not_the_key(self):
+        with self.assertLogs("yt_bot", level="WARNING") as cm:
+            bot._trigger_jellyfin_refresh(self.url, "WRONGKEY123")
+        text = "\n".join(cm.output)
+        self.assertIn("MediaBrowser Token", text)
+        self.assertNotIn("WRONGKEY123", text)
 
     def test_refresh_connection_failure_is_a_result_not_an_exception(self):
         ok, msg = bot._trigger_jellyfin_refresh("http://127.0.0.1:1", "SECRETKEY123")
@@ -666,12 +701,26 @@ class JellyfinApi(Base):
             bot._jellyfin_open(req, 5)
 
     def test_status_reachable_with_free_space(self):
-        with patch.dict(os.environ, {"JELLYFIN_URL": self.url, "JELLYFIN_API_KEY": "k", "JELLYFIN_MEDIA_DIR": self.media}):
+        with patch.dict(os.environ, {"JELLYFIN_URL": self.url, "JELLYFIN_API_KEY": FakeJellyfin.KEY, "JELLYFIN_MEDIA_DIR": self.media}):
+            ok, msg = bot._check_jellyfin_status()
+        self.assertTrue(ok, msg)
+        self.assertIn("v12.4.0", msg)  # the authenticated /System/Info answered
+        self.assertIn("GB free", msg)
+        self.assertIn(self.media, msg)
+
+    def test_status_reports_a_rejected_key(self):
+        with patch.dict(os.environ, {"JELLYFIN_URL": self.url, "JELLYFIN_API_KEY": "WRONGKEY123", "JELLYFIN_MEDIA_DIR": self.media}):
+            ok, msg = bot._check_jellyfin_status()
+        self.assertFalse(ok)
+        self.assertIn("API key rejected", msg)
+        self.assertNotIn("WRONGKEY123", msg)
+
+    def test_status_without_key_uses_the_public_endpoint(self):
+        with patch.dict(os.environ, {"JELLYFIN_URL": self.url, "JELLYFIN_API_KEY": "", "JELLYFIN_MEDIA_DIR": self.media}):
             ok, msg = bot._check_jellyfin_status()
         self.assertTrue(ok, msg)
         self.assertIn("v10.10.0", msg)
-        self.assertIn("GB free", msg)
-        self.assertIn(self.media, msg)
+        self.assertIn("API key not set", msg)
 
     def test_status_unreachable_and_unconfigured(self):
         with patch.dict(os.environ, {"JELLYFIN_URL": "http://127.0.0.1:1", "JELLYFIN_MEDIA_DIR": self.media}):
