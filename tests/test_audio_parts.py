@@ -72,6 +72,9 @@ class TestAudioPartsHelpers(unittest.TestCase):
 class TestAudioPartsFlows(unittest.TestCase):
 
     def setUp(self):
+        p = patch('bot._is_private_chat', return_value=True)  # the save buttons need a private chat
+        p.start()
+        self.addCleanup(p.stop)
         self.test_db = "test_audio_parts_ytbot.db"
         database.DB_PATH = self.test_db
         database.init_db()
@@ -98,7 +101,7 @@ class TestAudioPartsFlows(unittest.TestCase):
         text = mock_send.call_args[0][3]
         self.assertNotIn("Too long", text)
         self.assertIn(f"💿 Part 1/10 (00:00-10:00, Opus, ~9.4 MB) /ytm_{VID}_0_600", text)
-        self.assertIn(f"💾 /ytms_{VID}_0_600", text)
+        self.assertIn(f"💿💾 Save to Navidrome /ytms_{VID}_0_600", text)
 
     @patch('bot._send')
     @patch('bot._react')
@@ -113,7 +116,7 @@ class TestAudioPartsFlows(unittest.TestCase):
         caption = mock_send.call_args[0][3]
         self.assertIn("Part 2/10 [10:00-20:00]", caption)
         self.assertIn(f"Next part 3/10 (20:00-30:00): /ytm_{VID}_1200_1800", caption)
-        self.assertIn(f"Save to Navidrome: /ytms_{VID}_1200_1800", caption)
+        self.assertIn(f"Save to Navidrome /ytms_{VID}_1200_1800", caption)
 
     @patch('bot._tag_audio_file')
     def test_navidrome_parts_do_not_overwrite(self, mock_tag):

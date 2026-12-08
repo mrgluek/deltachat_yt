@@ -18,10 +18,13 @@ class MockBotCli:
     def on_start(self, func):
         return func
 
-sys.modules['deltabot_cli'] = MagicMock()
-sys.modules['deltabot_cli'].BotCli = MockBotCli
-sys.modules['deltachat2'] = MagicMock()
-sys.modules['deltachat2.events'] = MagicMock()
+try:  # only when the real packages are missing: other tests need the real deltachat2 types
+    import deltabot_cli, deltachat2, deltachat2.events  # noqa: F401
+except ImportError:
+    sys.modules['deltabot_cli'] = MagicMock()
+    sys.modules['deltabot_cli'].BotCli = MockBotCli
+    sys.modules['deltachat2'] = MagicMock()
+    sys.modules['deltachat2.events'] = MagicMock()
 
 import database
 import bot

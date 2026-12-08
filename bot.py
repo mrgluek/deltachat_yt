@@ -32,7 +32,7 @@ import transports_view
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("yt_bot")
 
-VERSION = "1.14.1"
+VERSION = "1.14.2"
 # Attachments over 64 KB are not downloaded automatically. Not 1 byte: the core then also defers
 # every plain text message (commands, links) to a one-by-one "download later", which delays replies.
 DOWNLOAD_LIMIT = 65536
@@ -4220,6 +4220,8 @@ async def _send_from_cache(bot, accid, msg, video_id, download_type, filepath, i
         short_id = clean_base
 
     is_admin = _is_dc_admin(bot, accid, msg.from_id)
+    # save buttons: the admin in a private 1:1 chat only
+    save_ok = is_admin and _is_private_chat(bot, accid, chat_id)
 
     if download_type == "video":
         chunk_s = start_time or 0
@@ -4264,9 +4266,9 @@ async def _send_from_cache(bot, accid, msg, video_id, download_type, filepath, i
                 next_range_str = _format_time_range(next_s, next_e)
                 next_cmd = f"/ytm_{short_id}_{next_s}_{next_e}"
                 caption += f"\n\n▶️ Next track: {next_title} ({next_range_str}): {next_cmd}"
-                if is_admin:
+                if save_ok:
                     nav_cmd = f"/ytms_{short_id}_{next_s}_{next_e}"
-                    caption += f"\n💾 Save to Navidrome: {nav_cmd}"
+                    caption += f"\n💿💾 Save to Navidrome {nav_cmd}"
         else:
             part_idx, audio_parts = _find_audio_part(total_duration, start_time, end_time)
             if part_idx is not None:
@@ -4275,8 +4277,8 @@ async def _send_from_cache(bot, accid, msg, video_id, download_type, filepath, i
                 if part_idx + 1 < len(audio_parts):
                     next_s, next_e = audio_parts[part_idx + 1]
                     caption += f"\n\n▶️ Next part {part_idx + 2}/{len(audio_parts)} ({_format_time_range(next_s, next_e)}): /ytm_{short_id}_{next_s}_{next_e}"
-                    if is_admin:
-                        caption += f"\n💾 Save to Navidrome: /ytms_{short_id}_{next_s}_{next_e}"
+                    if save_ok:
+                        caption += f"\n💿💾 Save to Navidrome /ytms_{short_id}_{next_s}_{next_e}"
             else:
                 caption = f"🎵 {title} ({dur_str}, {size_str}, {ext})\n\n🔗 {_make_yt_url(clean_base)}"
             if part_idx is None and (start_time is not None or end_time is not None) and total_duration:
@@ -4287,9 +4289,9 @@ async def _send_from_cache(bot, accid, msg, video_id, download_type, filepath, i
                     next_range_str = _format_time_range(next_s, next_e)
                     next_cmd = f"/ytm_{short_id}_{next_s}_{next_e}"
                     caption += f"\n\n▶️ Next chunk ({next_range_str}): {next_cmd}"
-                    if is_admin:
+                    if save_ok:
                         nav_cmd = f"/ytms_{short_id}_{next_s}_{next_e}"
-                        caption += f"\n💾 Save to Navidrome: {nav_cmd}"
+                        caption += f"\n💿💾 Save to Navidrome {nav_cmd}"
 
     _send(bot, accid, chat_id, caption, file=filepath)
 
@@ -5020,6 +5022,16 @@ def _download_thumbnail(thumbnail_url: str, safe_id: str) -> str | None:
     return None
 
 
+def _save_buttons(yts_cmd: str, nav_cmd: str) -> str:
+    """The admin's second line of a link's listing: save to Jellyfin (video) and to Navidrome (audio)."""
+    parts = []
+    if yts_cmd:
+        parts.append(f"📼 💾 Save to Jellyfin {yts_cmd}")
+    if nav_cmd:
+        parts.append(f"💿💾 Save to Navidrome {nav_cmd}")
+    return "   ".join(parts)
+
+
 def _handle_link_info(bot, accid, msg, video_id: str):
     """Fetch video info and reply with download commands (with caching)."""
     if video_id.startswith(("http://", "https://")) and not is_safe_url(video_id):
@@ -5207,9 +5219,10 @@ def _display_link_info(bot, accid, msg, video_id: str, info: dict, thumb_path: s
 
     video_url = _make_yt_url(clean_base)
     is_audio_only = bool(AUDIO_ONLY_URL_RE.search(video_url))
-    is_admin = _is_dc_admin(bot, accid, msg.from_id)
+    # The save buttons (Jellyfin, Navidrome) go on a line of their own, only for the admin in a private 1:1 chat
+    save_ok = _is_dc_admin(bot, accid, msg.from_id) and _is_private_chat(bot, accid, msg.chat_id)
     # /yts saves the whole video: no button for a time range or a chapter, none beyond its duration limit
-    yts_btn = (f"💾 /yts_{short_id}" if is_admin and not is_audio_only and start_time is None and end_time is None
+    yts_cmd = (f"/yts_{short_id}" if save_ok and not is_audio_only and start_time is None and end_time is None
                and 0 < (original_duration or duration or 0) <= YTS_MAX_SECONDS else "")
 
     if chapter:
@@ -5226,10 +5239,10 @@ def _display_link_info(bot, accid, msg, video_id: str, info: dict, thumb_path: s
         aud_cmd = f"/ytm_{short_id}_{c_start}_{c_end}"
         video_btn = f"📼 Track {track_num}{part_label} ({_format_time_range(p_start, p_end)}) {vid_cmd}"
         audio_btn = f"💿 Track {track_num} ({audio_fmt}, {audio_size_str}) {aud_cmd}"
-        nav_btn = f"💾 /ytms_{short_id}_{c_start}_{c_end}" if is_admin else ""
+        nav_cmd = f"/ytms_{short_id}_{c_start}_{c_end}" if save_ok else ""
         
         if is_audio_only:
-            btn_line = f"{audio_btn}   {nav_btn}" if nav_btn else audio_btn
+            btn_line = audio_btn
             lines = [
                 f"🎵 [Audio: \"{title}\" - Track {track_num}. {chapter['title']} ({dur_str})]({video_url})",
                 "",
@@ -5237,10 +5250,6 @@ def _display_link_info(bot, accid, msg, video_id: str, info: dict, thumb_path: s
             ]
         else:
             btn_line = f"{video_btn}   {audio_btn}"
-            if nav_btn:
-                btn_line += f"   {nav_btn}"
-            if yts_btn:
-                btn_line += f"\n🎞 {yts_btn}"
             lines = [
                 f"📺 [Video: \"{title}\" - Track {track_num}. {chapter['title']} ({dur_str})]({video_url})",
                 "",
@@ -5264,11 +5273,11 @@ def _display_link_info(bot, accid, msg, video_id: str, info: dict, thumb_path: s
         aud_cmd = f"/ytm_{short_id}_{s0}_{e0}"
         video_btn = f"📼 Track 1{part_label} ({_format_time_range(p_start, p_end)}) {vid_cmd}"
         audio_btn = f"💿 Track 1 ({audio_fmt}, {c0_size_str}) {aud_cmd}"
-        nav_btn = f"💾 /ytms_{short_id}_{s0}_{e0}" if is_admin else ""
+        nav_cmd = f"/ytms_{short_id}_{s0}_{e0}" if save_ok else ""
         total_dur_str = _format_duration(original_duration)
 
         if is_audio_only:
-            btn_line = f"{audio_btn}   {nav_btn}" if nav_btn else audio_btn
+            btn_line = audio_btn
             lines = [
                 f"🎵 [Audio: \"{title}\" ({total_dur_str}, {len(chapters)} tracks)]({video_url})",
                 f"Track 1: {t0} ({range_label})",
@@ -5277,10 +5286,6 @@ def _display_link_info(bot, accid, msg, video_id: str, info: dict, thumb_path: s
             ]
         else:
             btn_line = f"{video_btn}   {audio_btn}"
-            if nav_btn:
-                btn_line += f"   {nav_btn}"
-            if yts_btn:
-                btn_line += f"\n🎞 {yts_btn}"
             lines = [
                 f"📺 [Video: \"{title}\" ({total_dur_str}, {len(chapters)} tracks)]({video_url})",
                 f"Track 1: {t0} ({range_label})",
@@ -5314,7 +5319,7 @@ def _display_link_info(bot, accid, msg, video_id: str, info: dict, thumb_path: s
 
         can_audio = duration <= MAX_DURATION_AUDIO
         audio_btn = f"💿 {audio_fmt} ({audio_size_str}) {aud_cmd}" if can_audio else f"💿 Too long (> {MAX_DURATION_AUDIO // 60}m)"
-        nav_btn = f"💾 /ytms_{short_id}{range_suffix}" if is_admin and can_audio else ""
+        nav_cmd = f"/ytms_{short_id}{range_suffix}" if save_ok and can_audio else ""
         audio_parts = [] if has_range else _audio_parts(original_duration)
         if audio_parts:
             # Too long to send whole: offer the audio in 10-minute parts, part 1 now
@@ -5322,12 +5327,12 @@ def _display_link_info(bot, accid, msg, video_id: str, info: dict, thumb_path: s
             part_mb = (a_e - a_s) * 128 / 8192
             aud_cmd = f"/ytm_{short_id}_{a_s}_{a_e}"
             audio_btn = f"💿 Part 1/{len(audio_parts)} ({_format_time_range(a_s, a_e)}, {audio_fmt}, ~{part_mb:.1f} MB) {aud_cmd}"
-            nav_btn = f"💾 /ytms_{short_id}_{a_s}_{a_e}" if is_admin else ""
+            nav_cmd = f"/ytms_{short_id}_{a_s}_{a_e}" if save_ok else ""
         if has_range:
             dur_str = f"{_format_time_range(sec_s, sec_e)}, {dur_str}"
 
         if is_audio_only:
-            btn_line = f"{audio_btn}   {nav_btn}" if nav_btn else audio_btn
+            btn_line = audio_btn
             lines = [
                 f"🎵 [Audio: \"{title}\" ({dur_str})]({video_url})",
                 "",
@@ -5335,15 +5340,15 @@ def _display_link_info(bot, accid, msg, video_id: str, info: dict, thumb_path: s
             ]
         else:
             btn_line = f"{video_btn}   {audio_btn}"
-            if nav_btn:
-                btn_line += f"   {nav_btn}"
-            if yts_btn:
-                btn_line += f"\n🎞 {yts_btn}"
             lines = [
                 f"📺 [Video: \"{title}\" ({dur_str})]({video_url})",
                 "",
                 btn_line
             ]
+
+    save_line = _save_buttons(yts_cmd, nav_cmd)
+    if save_line:
+        lines.append(save_line)
 
     _send(bot, accid, msg.chat_id, "\n".join(lines), file=thumb_path)
 
