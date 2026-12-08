@@ -13,6 +13,7 @@ A simple Delta Chat bot that downloads YouTube videos and audio via `yt-dlp`. De
 - **Audio Downloads (`/ytm`):** Audio longer than 60 minutes (without chapters) is offered in 10-minute parts (`Part 1/N`, `/ytm_ID_0_600`) with `▶️ Next part` links, keeping the original quality. Extracts audio as high-quality Opus with embedded metadata tags (Title, Artist, Album, Track Number, Cover Art, embedded plain-text `LYRICS`) and the original video URL embedded in the file's description/comment metadata tag. Direct stream-copied without re-encoding to preserve original audio quality.
 - **Subtitles & Lyrics Extraction:** Automatically downloads official or auto-generated YouTube subtitles, embeds clean plain-text lyrics into the audio file, and generates synchronized `.lrc` karaoke files.
 - **Navidrome / Subsonic Integration (`/ytms`):** Admin command to save downloaded tagged audio directly into a Navidrome music directory organized by Artist/Album/Title along with synchronized `.lrc` companion files for karaoke lyrics display, and immediately trigger a Subsonic REST API library scan (`startScan.view`). Seamlessly handles sliced tracks from long DJ sets and compilations. Long recordings without chapters are saved part by part as one album (`03 - Title.opus`, track 3/10), with a link to save the next part.
+- **Jellyfin Integration (`/yts`):** Admin command to save a whole video (up to 720p, 2 GB, 1 hour; not the 50 MB / 30 min chat limits of `/yt`) into a Jellyfin library folder as `Channel/Year/Title [id].mp4` with an `.nfo` (title, description, date, channel), a thumbnail and subtitles, then ask Jellyfin to scan. Free disk space is checked first.
 - **YouTube Music Optimization:** Automatically hides the video download button (`/yt`) for `music.youtube.com` links to treat them as audio-only. Automatically retries downloads and metadata fetches in cookie-less guest mode if cookie-based attempts fail (e.g., due to PO Token blocks or expired cookies).
 - **Auto-Detection:** Automatically detects links in chat and provides download options with **video thumbnails** and estimated file sizes.
 - **Fast Commands:** Use `/yt_VIDEOID` or `/ytm_VIDEOID` (for YouTube) or `/yt URL` (generic) for quick downloads.
@@ -43,6 +44,8 @@ A simple Delta Chat bot that downloads YouTube videos and audio via `yt-dlp`. De
 - `/ytm_<video_id>` - Download audio by ID.
 - `/ytms <url>` - Save audio to Navidrome library via Subsonic API (Admin only).
 - `/ytms_<video_id>` - Save audio to Navidrome by ID (Admin only).
+- `/yts <url>` - Save the video to the Jellyfin library (Admin only).
+- `/yts_<video_id>` - Save the video to Jellyfin by ID (Admin only). The listings of a link show a `💾 /yts_<id>` button next to `/ytms_` for the admin.
 - `/stats` - View bot usage statistics, disk space, and service status diagnostics for YouTube, Yandex Music, and Navidrome (Admin only).
 - `/help` - Show help message.
 - `/initadmin` - Claim bot ownership (first time setup).
@@ -116,7 +119,7 @@ A plain `/help` sent in a group chat is answered in a private 1:1 chat with the 
 
 The bot runs as an unprivileged user (uid 10001 by default), with all Linux capabilities dropped, `no-new-privileges` and a process limit. `docker-entrypoint.sh` starts as root only to give `./data` (and the account directory `./data/ytbot`) to that user once and then drops privileges; later starts change nothing. The account directory is now mounted at `/home/bot/.config/ytbot` (it was `/root/.config/ytbot`); the host path `./data/ytbot` is unchanged.
 
-- `BOT_UID` / `BOT_GID` in `.env` choose another uid. If the bot writes into a Navidrome music folder (`/ytms`), the bot user needs write access there: the entrypoint does not touch that folder, so either `chown` it to the bot uid or set `BOT_UID` to its owner.
+- `BOT_UID` / `BOT_GID` in `.env` choose another uid. If the bot writes into a Navidrome music folder (`/ytms`) or a Jellyfin folder (`/yts`), the bot user needs write access there: the entrypoint does not touch that folder, so either `chown` it to the bot uid or set `BOT_UID` to its owner.
 - `BOT_UID=0` runs the bot as root as before (capabilities stay dropped).
 - Deno is installed from a pinned release with a SHA-256 check and `yt-dlp` is pinned in `requirements.txt`; bump both on purpose (the Dockerfile comment says how).
 - `.env` is not copied into the image (`.dockerignore`).
@@ -246,6 +249,33 @@ Then restart the container:
 docker compose up -d
 ```
 
+## Jellyfin Integration (`/yts`)
+
+`/yts <url>` (admin only) downloads the best video up to 720p plus the best audio, merged to mp4, and saves it where Jellyfin can read it:
+
+```
+<JELLYFIN_MEDIA_DIR>/<Channel>/<Year>/<Title> [<video id>].mp4
+                                      <Title> [<video id>].nfo          title, description, date, channel, YouTube id
+                                      <Title> [<video id>]-thumb.jpg    thumbnail
+                                      <Title> [<video id>].en.srt       subtitles, when the video has them (en, ru)
+```
+
+All names are cleaned (no `/`, no `..`), files are written under a temporary name and renamed, folders get mode 0755 and files 0644 so Jellyfin (another uid) can read them. A video that is already saved (same id) is skipped, never overwritten, and the reply says so. A time range in the link is ignored: the whole video is saved. Limits: 720p, 2 GB, 1 hour, no live streams, and the bot refuses to start when the Jellyfin folder has less than 10 GB free (all settable, see the table above). `/stats` and `/help` show whether Jellyfin answers and how much space is left.
+
+### Bot side
+
+1. Mount the folder in `docker-compose.override.yml` (see `docker-compose.override.yml.example`): `/path/to/jellyfin/media/yt:/jellyfin`.
+2. Permissions: the bot user (uid 10001 by default, or `BOT_UID`) must be able to **write** that folder. The entrypoint does not touch it (same as `/music`): `chown` it to the bot uid, or set `BOT_UID` to its owner. Jellyfin only needs to read it: files come out 0644 and folders 0755 whatever the bot's umask.
+3. Set `JELLYFIN_URL` (an address the bot container can reach, e.g. `http://jellyfin:8096` on a shared Docker network) and `JELLYFIN_API_KEY` in `.env`; `JELLYFIN_MEDIA_DIR` stays `/jellyfin` unless you mount elsewhere. Without URL and key the video is still saved; the reply then says the scan was not started.
+
+### Jellyfin side
+
+1. Mount the same folder into Jellyfin, read-only is enough (e.g. `/path/to/jellyfin/media/yt:/media/yt:ro`).
+2. Dashboard > Libraries > Add library: type **Shows** or **Home videos & photos**, folder `/media/yt`. Enable "Enable real-time monitoring" (the fallback when the API scan fails) and, for Shows, the NFO metadata reader.
+3. Dashboard > API keys > add a key for the bot and put it in `JELLYFIN_API_KEY`. The bot sends it only in the `X-Emby-Token` header of `POST /Library/Refresh` and never logs it.
+
+If the scan call fails, the file is still saved and the reply says so; real-time monitoring or a manual scan then picks it up.
+
 ## Configuration & Environment Variables
 
 | Variable | Description | Default |
@@ -260,6 +290,11 @@ docker compose up -d
 | `MAX_CONCURRENT_YTDLP` | `yt-dlp` runs at the same time (downloads and link previews). | `5` |
 | `BOT_UID` / `BOT_GID` | User the container runs the bot as (see "Container user and permissions"). | `10001` / same as uid |
 | `BLOCKED_NETS` | Extra addresses or networks the bot must never connect to: the host's own public IPs, other services reachable from the container (comma-separated). Private, loopback, link-local, CGNAT and Docker ranges are always blocked. | *(empty)* |
+| `JELLYFIN_URL` / `JELLYFIN_API_KEY` | Jellyfin address and API key for the library scan after `/yts` (optional). | *(empty)* |
+| `JELLYFIN_MEDIA_DIR` | Jellyfin library folder inside the container. | `/jellyfin` |
+| `YTS_MAX_HEIGHT` / `YTS_MAX_BYTES` / `YTS_MAX_SECONDS` | Limits of `/yts`: video height, file size in bytes, duration in seconds. | `720` / `2147483648` / `3600` |
+| `YTS_MIN_FREE_GB` | `/yts` refuses to start with less free space than this on the Jellyfin folder. | `10` |
+| `YTS_TIMEOUT_SECONDS` | Time limit of one `/yts` download. | `3600` |
 | `DENO_PATH` | Path of the `deno` binary for `yt-dlp` challenges. | `/usr/local/bin/deno` |
 
 `.env.example` lists every setting; `docker-compose.yml` passes exactly the variables in its `environment:` list, so a new setting must be added there too (a test checks this).

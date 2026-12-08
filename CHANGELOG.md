@@ -2,6 +2,19 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.14.0] - 2026-12-08
+
+### Added
+- **`/yts` (admin only): save a video into the Jellyfin library.** `/yts <url>`, `/yts_<video_id>`, and a `💾 /yts_<id>` button next to the `/ytms_` buttons in a link's listing. It has its own download path with its own limits (not the 50 MB / 30 min of `/yt`): best video up to 720p plus best audio merged to mp4, at most 2 GB (`--max-filesize`, and a final check), at most 1 hour (`--match-filter`, no live streams), directory watchdog at 2 x 2 GB + 512 MB (the video and audio streams and the merged file exist together) and a 1 h timeout. All limits are settings: `YTS_MAX_HEIGHT`, `YTS_MAX_BYTES`, `YTS_MAX_SECONDS`, `YTS_TIMEOUT_SECONDS`. It uses the same yt-dlp slot (`MAX_CONCURRENT_YTDLP`), proxy, cookie and fallback handling, and the same duplicate-request guard as the other downloads.
+- **Layout:** `<JELLYFIN_MEDIA_DIR>/<Channel>/<Year>/<Title> [<id>].mp4` plus `.nfo` (title, plot, aired date, studio = channel, `uniqueid` youtube; values XML-escaped, control characters removed), `-thumb.jpg` and `.en.srt`/`.ru.srt` when yt-dlp got them. Every path part goes through the file-name cleaner and the result is checked to stay inside the Jellyfin folder (also against symlinks). Sidecars are written first and the video last, each under a temporary name and then renamed. Folders are 0755 and files 0644 (Jellyfin runs as another uid). A video with the same id already in the folder is skipped, never overwritten, and the reply says so.
+- **Free-space check:** `/yts` refuses to start with less than `YTS_MIN_FREE_GB` (default 10) free on the Jellyfin folder.
+- **Jellyfin library scan:** after saving, `POST {JELLYFIN_URL}/Library/Refresh` with the key from `JELLYFIN_API_KEY` in the `X-Emby-Token` header (never logged, never followed through a redirect). If the call fails the file stays saved and the reply says the scan failed. URL and key are optional.
+- **`/stats` and `/help` show Jellyfin** (reachable, version, free space of the folder), cached for 5 minutes like the Navidrome line.
+- `.env.example`, `docker-compose.yml`, `docker-compose.override.yml.example` and the README got the Jellyfin settings, the `/jellyfin` mount, the bot-uid write permission and the Jellyfin library setup.
+
+### Load
+One yt-dlp + ffmpeg job per `/yts` command, under the existing slot limit; no timer, no per-item loop. The status check is one HTTP request every 5 minutes at most, only when the admin asks for `/stats` or `/help`. Copying the finished file, the Jellyfin call and the free-space check run in worker threads, not on the event loop. The Jellyfin folder is read once per command (one directory listing to see whether the video is already there).
+
 ## [1.13.1] - 2026-12-02
 
 Hotfix: the compose file is accepted by Docker Compose v5.7 again.

@@ -11,6 +11,8 @@ import threading
 import time
 import contextlib
 import urllib.request
+import urllib.error
+import xml.etree.ElementTree as ET
 import urllib.parse
 import hashlib
 import ipaddress
@@ -30,7 +32,7 @@ import transports_view
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("yt_bot")
 
-VERSION = "1.13.1"
+VERSION = "1.14.0"
 # Attachments over 64 KB are not downloaded automatically. Not 1 byte: the core then also defers
 # every plain text message (commands, links) to a one-by-one "download later", which delays replies.
 DOWNLOAD_LIMIT = 65536
@@ -143,6 +145,22 @@ CHUNK_DURATION_VIDEO = 600  # 10 minutes (600 seconds)
 # Max file size limit
 MAX_FILESIZE_MB = 50
 MAX_FILESIZE_BYTES = MAX_FILESIZE_MB * 1024 * 1024
+
+# /yts: save a video into the Jellyfin library (admin only). Its own limits, not the chat ones above.
+def _env_int(name: str, default: int, minimum: int = 1) -> int:
+    try:
+        return max(minimum, int(os.getenv(name) or default))
+    except ValueError:
+        return default
+
+YTS_MAX_HEIGHT = _env_int("YTS_MAX_HEIGHT", 720)
+YTS_MAX_BYTES = _env_int("YTS_MAX_BYTES", 2 * 1024 ** 3)          # final file, 2 GB
+YTS_MAX_SECONDS = _env_int("YTS_MAX_SECONDS", 3600)               # 1 hour
+YTS_MIN_FREE_BYTES = _env_int("YTS_MIN_FREE_GB", 10, minimum=0) * 1024 ** 3   # refuse below this much free space
+YTS_DOWNLOAD_TIMEOUT = _env_int("YTS_TIMEOUT_SECONDS", 3600)
+# yt-dlp keeps the video stream, the audio stream and the merged file at the same time, so the working
+# directory can hold about twice the final size before the streams are deleted.
+YTS_MAX_DIR_BYTES = 2 * YTS_MAX_BYTES + 512 * 1024 * 1024
 
 # YouTube URL patterns
 YT_URL_RE = re.compile(
@@ -2783,7 +2801,7 @@ STATUS_PAGE_MAX_BYTES = 5 * 1024 * 1024
 STATUS_CACHE_SECONDS = 300
 _status_cache: dict[str, tuple[float, tuple[bool, str]]] = {}
 _status_lock = threading.Lock()
-status_checks_run = {"youtube": 0, "yandex": 0, "navidrome": 0}  # network checks actually made (tests, load numbers)
+status_checks_run = {"youtube": 0, "yandex": 0, "navidrome": 0, "jellyfin": 0}  # network checks actually made (tests, load numbers)
 
 
 _status_name_locks: dict[str, threading.Lock] = {}
@@ -3370,6 +3388,419 @@ def _warn_anti_spam_once(key: str) -> bool:
                 del _anti_spam_warnings[k]
         return True
 
+# ── /yts: save a video into the Jellyfin library ──
+
+def _get_jellyfin_config() -> tuple[str | None, str | None, str]:
+    """(url, api_key, media_dir) from the environment or the database. URL and key are optional:
+    without them the video is still saved and Jellyfin's own folder watching has to pick it up."""
+    url = os.getenv("JELLYFIN_URL") or database.get_config("jellyfin_url")
+    api_key = os.getenv("JELLYFIN_API_KEY") or database.get_config("jellyfin_api_key")
+    media_dir = os.getenv("JELLYFIN_MEDIA_DIR") or database.get_config("jellyfin_media_dir") or "/jellyfin"
+    return url, api_key, media_dir
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None  # the API key must never follow a redirect to another host
+
+
+def _jellyfin_open(req: urllib.request.Request, timeout: float):
+    # No proxy from the environment: Jellyfin is a service of our own network, not the internet.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect)
+    return opener.open(req, timeout=timeout)
+
+
+def _trigger_jellyfin_refresh(url: str, api_key: str | None) -> tuple[bool, str]:
+    """Ask Jellyfin to scan its libraries (POST /Library/Refresh). The API key is only sent in a
+    header and never logged or put into a message."""
+    if not url:
+        return False, "Jellyfin URL is not configured (JELLYFIN_URL)"
+    if not api_key:
+        return False, "Jellyfin API key is not configured (JELLYFIN_API_KEY)"
+    req = urllib.request.Request(
+        f"{url.rstrip('/')}/Library/Refresh", data=b"", method="POST",
+        headers={"X-Emby-Token": api_key, "User-Agent": "DeltaChatYTBot/1.0"})
+    try:
+        with _jellyfin_open(req, 15) as resp:
+            resp.read(1024)
+            if 200 <= resp.status < 300:
+                return True, "Library scan started"
+            return False, f"HTTP {resp.status}"
+    except urllib.error.HTTPError as e:
+        e.close()
+        if e.code in (401, 403):
+            return False, f"Jellyfin rejected the API key (HTTP {e.code})"
+        return False, f"Jellyfin answered HTTP {e.code}"
+    except Exception as e:
+        logger.error(f"Error triggering Jellyfin refresh: {type(e).__name__}")
+        return False, f"Connection failed ({type(e).__name__})"
+
+
+def _check_jellyfin_status() -> tuple[bool, str]:
+    """Jellyfin reachable (GET /System/Info/Public, no key needed) plus the free space of the media folder."""
+    url, api_key, media_dir = _get_jellyfin_config()
+    if not url:
+        return False, "Not configured (set JELLYFIN_URL, JELLYFIN_API_KEY, JELLYFIN_MEDIA_DIR)"
+    try:
+        req = urllib.request.Request(f"{url.rstrip('/')}/System/Info/Public", headers={"User-Agent": "DeltaChatYTBot/1.0"})
+        with _jellyfin_open(req, 10) as resp:
+            data = json.loads(resp.read(STATUS_PAGE_MAX_BYTES).decode("utf-8"))
+        version = data.get("Version") or "OK"
+    except Exception as e:
+        return False, f"Connection failed ({type(e).__name__})"
+    if os.path.isdir(media_dir):
+        try:
+            free = shutil.disk_usage(media_dir).free
+            folder = f"folder OK: `{media_dir}`, {free / 1024 ** 3:.1f} GB free"
+        except OSError:
+            folder = f"folder unreadable: `{media_dir}`"
+    else:
+        folder = f"folder missing: `{media_dir}`"
+    key = "" if api_key else ", API key not set"
+    return True, f"Jellyfin v{version} ({folder}{key})"
+
+
+def _yts_free_space_error(media_dir: str) -> str | None:
+    """None if /yts may start, else the refusal text. Checked before every download."""
+    try:
+        free = shutil.disk_usage(media_dir).free
+    except OSError as e:
+        logger.error(f"Cannot read free space of {media_dir}: {e}")
+        return "❌ Cannot read the free space of the Jellyfin folder."
+    if free < YTS_MIN_FREE_BYTES:
+        return (f"❌ Not enough free disk space: {free / 1024 ** 3:.1f} GB free, "
+                f"/yts needs at least {YTS_MIN_FREE_BYTES / 1024 ** 3:.0f} GB.")
+    return None
+
+
+# Characters XML 1.0 cannot carry (and C0/C1 controls); newline and tab are kept for the plot.
+_XML_BAD_RE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\ufffe\uffff\ud800-\udfff]")
+
+
+def _xml_text(value, limit: int, multiline: bool = False) -> str:
+    text = _XML_BAD_RE.sub("", str(value or ""))
+    if not multiline:
+        text = re.sub(r"\s+", " ", text)
+    return text.strip()[:limit]
+
+
+def _jellyfin_nfo(info: dict, video_id: str) -> str:
+    """Kodi/Jellyfin style .nfo: title, plot, aired date, studio (the channel), YouTube id. ElementTree
+    escapes the values; control characters are removed first."""
+    root = ET.Element("episodedetails")
+    ET.SubElement(root, "title").text = _xml_text(info.get("title") or video_id, 300)
+    ET.SubElement(root, "plot").text = _xml_text(info.get("description"), 4000, multiline=True)
+    upload = str(info.get("upload_date") or "")
+    if re.fullmatch(r"\d{8}", upload):
+        aired = f"{upload[:4]}-{upload[4:6]}-{upload[6:]}"
+        ET.SubElement(root, "aired").text = aired
+        ET.SubElement(root, "premiered").text = aired
+        ET.SubElement(root, "year").text = upload[:4]
+    channel = info.get("channel") or info.get("uploader")
+    if channel:
+        ET.SubElement(root, "studio").text = _xml_text(channel, 200)
+    uid = ET.SubElement(root, "uniqueid", {"type": "youtube", "default": "true"})
+    uid.text = _xml_text(info.get("id") or video_id, 64)
+    ET.indent(root)
+    return '<?xml version="1.0" encoding="utf-8" standalone="yes"?>\n' + ET.tostring(root, encoding="unicode") + "\n"
+
+
+def _yts_layout(info: dict, video_id: str, media_dir: str) -> tuple[str, str]:
+    """(directory, file name without extension) for <Channel>/<Year>/<Title> [<id>]. Every component goes
+    through _sanitize_filename, and the result is checked to stay inside media_dir."""
+    channel = _sanitize_filename(info.get("channel") or info.get("uploader") or "Unknown Channel")
+    upload = str(info.get("upload_date") or "")
+    year = upload[:4] if re.fullmatch(r"\d{8}", upload) else "Unknown"
+    vid = _sanitize_filename(info.get("id") or video_id, 40)
+    title = _sanitize_filename(info.get("title") or "Untitled")
+    target_dir = os.path.join(media_dir, channel, year)
+    root = os.path.realpath(media_dir)
+    real = os.path.realpath(target_dir)
+    if os.path.commonpath([root, real]) != root or real == root:
+        raise ValueError("Refusing to write outside the Jellyfin folder")
+    return target_dir, f"{title} [{vid}]"
+
+
+def _yts_existing(target_dir: str, stem: str) -> str | None:
+    """The video already saved for this id in target_dir (any title), or None."""
+    m = re.search(r" \[([^\[\]]+)\]$", stem)
+    if not m or not os.path.isdir(target_dir):
+        return None
+    suffix = f" [{m.group(1)}]"
+    for name in os.listdir(target_dir):
+        base, ext = os.path.splitext(name)
+        if ext.lower() in (".mp4", ".mkv", ".webm") and base.endswith(suffix):
+            return os.path.join(target_dir, name)
+    return None
+
+
+def _yts_place(src: str, dest: str) -> None:
+    """Copy src next to dest under a temporary name, make it world-readable, rename it into place."""
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(dest), prefix=".yts-", suffix=".part")
+    os.close(fd)
+    try:
+        shutil.copyfile(src, tmp)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, dest)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _yts_write_text(dest: str, text: str) -> None:
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(dest), prefix=".yts-", suffix=".part")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, dest)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _save_to_jellyfin(src_dir: str, filepath: str, info: dict, media_dir: str, video_id: str) -> tuple[str | None, list[str], str | None]:
+    """Put the downloaded video, its .nfo, thumbnail and subtitles into the Jellyfin folder.
+    Returns (video_path, extra_file_names, error). Existing videos are skipped, never overwritten (the
+    caller checks that first; a race ends in os.replace keeping one complete file). The sidecars go first
+    and the video last, so Jellyfin never sees a video without its metadata. Blocking: run in a thread."""
+    try:
+        if not filepath or not os.path.isfile(filepath) or os.path.getsize(filepath) == 0:
+            return None, [], "Downloaded file is missing or empty"
+        if os.path.getsize(filepath) > YTS_MAX_BYTES:
+            return None, [], f"📦 Video exceeds the {_format_size(YTS_MAX_BYTES)} limit"
+        target_dir, stem = _yts_layout(info, video_id, media_dir)
+        # create the directories one by one so the new ones can be made world-readable whatever the umask
+        missing = []
+        d = target_dir
+        while not os.path.isdir(d) and os.path.realpath(d) != os.path.realpath(media_dir):
+            missing.append(d)
+            d = os.path.dirname(d)
+        for d in reversed(missing):
+            os.mkdir(d)
+            os.chmod(d, 0o755)
+
+        extras = []
+        src_base = os.path.splitext(filepath)[0]
+        _yts_write_text(os.path.join(target_dir, f"{stem}.nfo"), _jellyfin_nfo(info, video_id))
+        extras.append(f"{stem}.nfo")
+        thumb = src_base + ".jpg"
+        if os.path.isfile(thumb):
+            _yts_place(thumb, os.path.join(target_dir, f"{stem}-thumb.jpg"))
+            extras.append(f"{stem}-thumb.jpg")
+        sub_re = re.compile(re.escape(os.path.basename(src_base)) + r"\.([A-Za-z0-9-]{2,15})\.(srt|vtt)$")
+        for name in sorted(os.listdir(src_dir)):
+            m = sub_re.fullmatch(name)
+            if m:
+                out = f"{stem}.{m.group(1)}.{m.group(2)}"
+                _yts_place(os.path.join(src_dir, name), os.path.join(target_dir, out))
+                extras.append(out)
+        dest = os.path.join(target_dir, stem + os.path.splitext(filepath)[1].lower())
+        _yts_place(filepath, dest)
+        return dest, extras, None
+    except Exception as e:
+        logger.error(f"Failed to save video to the Jellyfin folder: {e}")
+        return None, [], _public_error(e)
+
+
+async def _download_video_library(video_id: str, output_dir: str, use_cookies: bool = True,
+                                  custom_proxy: str = None, player_client: str = None) -> tuple[str | None, dict | None, str | None]:
+    """Download one video for /yts: best video up to YTS_MAX_HEIGHT plus best audio, merged to mp4, with
+    thumbnail and manual subtitles. Own limits (size, duration, directory watchdog); same slot, proxy
+    and cookie handling as the other downloads. Returns (filepath, info, error)."""
+    safe_id = _get_cache_id(video_id)
+    h = YTS_MAX_HEIGHT
+    fmt = f"bv*[height<={h}][ext=mp4]+ba[ext=m4a]/bv*[height<={h}]+ba/b[height<={h}]"
+    cmd = [
+        "yt-dlp", "--no-playlist", "-f", fmt,
+        "--match-filter", f"duration<=?{YTS_MAX_SECONDS} & !is_live",
+        "--max-filesize", str(YTS_MAX_BYTES),
+        "--merge-output-format", "mp4",
+        "--write-thumbnail", "--convert-thumbnails", "jpg",
+        "--write-subs", "--sub-langs", "en.*,ru.*", "--convert-subs", "srt",
+        "--no-warnings", "--geo-bypass",
+        "--js-runtimes", f"deno:{DENO_PATH}",
+        "--no-cache-dir", "--no-config",
+        "--add-header", "Accept-Language: en-US,en;q=0.9",
+        "--print-json",
+        "-o", os.path.join(output_dir, f"{safe_id}.%(ext)s"),
+    ]
+    if player_client:
+        cmd.extend(["--extractor-args", f"youtube:player_client={player_client}"])
+    url = _make_yt_url(video_id)
+    active_proxy = _get_active_proxy(url, custom_proxy)
+    try:
+        returncode, stdout, stderr = await _run_ytdlp(
+            cmd, url, active_proxy=active_proxy, use_cookies=use_cookies, timeout=YTS_DOWNLOAD_TIMEOUT,
+            watch_dir=output_dir, max_dir_bytes=YTS_MAX_DIR_BYTES)
+        err = stderr.decode(errors="replace").strip()
+        low = err.lower()
+        if returncode != 0:
+            if not player_client and ("403" in err or "forbidden" in low or "ffmpeg exited with code" in low or "requested format is not available" in low):
+                logger.info(f"403/format issue saving {video_id}; retrying with the mobile player client")
+                return await _download_video_library(video_id, output_dir, use_cookies, custom_proxy, player_client="android,ios,web")
+            logger.warning(f"Library download failed for {video_id}: {err}")
+            return None, None, f"yt-dlp error: {_public_error(err)[:200]}"
+        if not stdout:
+            if "filesize" in low:
+                return None, None, f"📦 Video exceeds the {_format_size(YTS_MAX_BYTES)} limit"
+            if "duration" in low or "filter" in low or "live" in low:
+                return None, None, f"⏱ Video is longer than {YTS_MAX_SECONDS // 60} minutes or is a live stream"
+            return None, None, "⚠️ Video was filtered out (possibly too large or restricted)"
+        info = json.loads(stdout)
+        for ext in (".mp4", ".mkv", ".webm"):
+            path = os.path.join(output_dir, safe_id + ext)
+            if os.path.isfile(path):
+                return path, info, None
+        return None, info, "Download completed but file not found"
+    except asyncio.TimeoutError:
+        return None, None, f"⏱ Download timed out ({YTS_DOWNLOAD_TIMEOUT // 60} min limit)"
+    except DirTooLarge:
+        logger.warning(f"Library download of {video_id} killed: more than {YTS_MAX_DIR_BYTES // (1024 * 1024)} MB on disk")
+        return None, None, f"📦 Video exceeds the {_format_size(YTS_MAX_BYTES)} limit"
+    except SlotBusy:
+        return None, None, "The bot is busy right now, please try again in a minute."
+    except Exception as e:
+        logger.error(f"Error in _download_video_library for {video_id}: {e}")
+        return None, None, f"Error: {_public_error(e)}"
+
+
+def _run_yts(bot, accid, msg, video_id: str):
+    """Run /yts in a background thread with its own event loop."""
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        loop.run_until_complete(_do_yts(bot, accid, msg, video_id))
+    finally:
+        loop.close()
+
+
+async def _do_yts(bot, accid, msg, video_id: str):
+    """Download a video (up to YTS_MAX_HEIGHT), save it with .nfo, thumbnail and subtitles into the
+    Jellyfin folder, and ask Jellyfin to scan. One yt-dlp+ffmpeg job per command; no timers."""
+    chat_id = msg.chat_id
+    req_msg_id = msg.id
+    loop = asyncio.get_running_loop()
+    jf_url, jf_key, media_dir = _get_jellyfin_config()
+    if not os.path.isdir(media_dir):
+        _react(bot, accid, req_msg_id, "❌")
+        _send(bot, accid, chat_id, f"⚠️ The Jellyfin folder `{media_dir}` does not exist in the bot. Mount it and set JELLYFIN_MEDIA_DIR (see README).")
+        return
+
+    note = ""
+    start_time, end_time = _parse_time_param(video_id)
+    if start_time is not None or end_time is not None:
+        video_id = _get_base_video_id(video_id)
+        note = "ℹ️ /yts saves the whole video; the time range was ignored.\n"
+
+    process_key = f"yts_{chat_id}_{video_id}"
+    with _processing_lock:
+        if process_key in _processing:
+            return
+        _processing.add(process_key)
+
+    try:
+        if not _check_disk_space(bot, accid, msg):
+            return
+        refusal = await loop.run_in_executor(None, _yts_free_space_error, media_dir)
+        if refusal:
+            _react(bot, accid, req_msg_id, "❌")
+            _send(bot, accid, chat_id, refusal)
+            return
+
+        _react(bot, accid, req_msg_id, "⏳")
+        configs = _get_fallback_configs(video_id)
+        info, error, first_cfg = await _fetch_video_info_with_fallback(video_id)
+        if not info:
+            _react(bot, accid, req_msg_id, "❌")
+            _send(bot, accid, chat_id, f"❌ Could not fetch video info: {error or 'Unknown error'}")
+            return
+        try:
+            duration = int(round(float(info.get("duration") or 0)))
+        except (ValueError, TypeError):
+            duration = 0
+        if info.get("is_live") or info.get("live_status") in ("is_live", "is_upcoming"):
+            _react(bot, accid, req_msg_id, "❌")
+            _send(bot, accid, chat_id, "❌ Live streams cannot be saved.")
+            return
+        if duration > YTS_MAX_SECONDS:
+            _react(bot, accid, req_msg_id, "❌")
+            _send(bot, accid, chat_id, f"⏱ Video duration ({_format_duration(duration)}) exceeds the /yts limit of {YTS_MAX_SECONDS // 60} minutes.")
+            return
+
+        title = info.get("title") or video_id
+        target_dir, stem = _yts_layout(info, video_id, media_dir)
+        existing = await loop.run_in_executor(None, _yts_existing, target_dir, stem)
+        if existing:
+            _react(bot, accid, req_msg_id, "ℹ️")
+            _send(bot, accid, chat_id, f"{note}ℹ️ Already in the Jellyfin library, skipped (nothing is overwritten):\n`{os.path.relpath(existing, media_dir)}`")
+            return
+
+        _send(bot, accid, chat_id, f"{note}⬇️ Saving to Jellyfin: {title} ({_format_duration(duration) if duration else '?'}, up to {YTS_MAX_HEIGHT}p). This can take a few minutes.")
+
+        dest = None
+        extras: list[str] = []
+        last_error = None
+        with get_download_lock(video_id + "yts"):
+            for idx in range(first_cfg, len(configs)):
+                cfg = configs[idx]
+                tmpdir = tempfile.mkdtemp(prefix="yts_")
+                try:
+                    dl_path, dl_info, dl_err = await _download_video_library(
+                        video_id, tmpdir, use_cookies=cfg["use_cookies"], custom_proxy=cfg["proxy"])
+                    if dl_err:
+                        last_error = dl_err
+                        if dl_err.startswith(BUSY_PREFIX):
+                            break
+                        continue
+                    if dl_info:
+                        info = dl_info
+                    _react(bot, accid, req_msg_id, "⌛")
+                    dest, extras, save_err = await loop.run_in_executor(
+                        None, _save_to_jellyfin, tmpdir, dl_path, info, media_dir, video_id)
+                    if save_err:
+                        last_error = save_err
+                        dest = None
+                    break
+                finally:
+                    shutil.rmtree(tmpdir, ignore_errors=True)
+        if not dest:
+            _react(bot, accid, req_msg_id, "❌")
+            _send(bot, accid, chat_id, f"❌ {last_error or 'Download failed'}")
+            return
+
+        filesize = os.path.getsize(dest)
+        scan_ok, scan_msg = await loop.run_in_executor(None, _trigger_jellyfin_refresh, jf_url, jf_key)
+        if scan_ok:
+            scan_line = f"🔄 **Jellyfin scan:** {scan_msg}"
+        else:
+            scan_line = (f"⚠️ **The file is saved, but the Jellyfin scan failed:** {scan_msg}. "
+                         f"Jellyfin's own folder watching may still pick it up; otherwise run a library scan by hand.")
+        _send(bot, accid, chat_id,
+              f"{note}💾 **Saved to Jellyfin library!**\n\n"
+              f"🎬 **Title:** {title}\n"
+              f"👤 **Channel:** {info.get('channel') or info.get('uploader') or 'Unknown'}\n"
+              f"📁 **Path:** `{os.path.relpath(dest, media_dir)}` ({_format_duration(duration) if duration else '?'}, {_format_size(filesize)}"
+              f"{', ' + str(len(extras)) + ' extra files' if extras else ''})\n"
+              f"{scan_line}\n\n"
+              f"🔗 {_make_yt_url(_get_base_video_id(video_id))}")
+        _react(bot, accid, req_msg_id, "☑️")
+        database.add_download(chat_id, msg.from_id, video_id, title, duration, "video_jellyfin", filesize)
+    except Exception as e:
+        logger.error(f"Error in _do_yts for {video_id}: {e}", exc_info=True)
+        _react(bot, accid, req_msg_id, "❌")
+        _send(bot, accid, chat_id, f"❌ Error saving to Jellyfin: {_public_error(e)}")
+    finally:
+        with _processing_lock:
+            _processing.discard(process_key)
+
+
 def _check_disk_space(bot, accid, msg) -> bool:
     """Returns True if there is enough space, False if blocked. Warns admin if low."""
     usage = shutil.disk_usage(CACHE_DIR)
@@ -3871,6 +4302,48 @@ def ytms_command(bot, accid, event):
     t.start()
 
 
+@dc_cli.on(events.NewMessage(command="/yts", is_bot=None))
+def yts_command(bot, accid, event):
+    if _is_bot_blocked(bot, accid, event.msg):
+        return
+    if accid != dc_accid:
+        return
+    msg = event.msg
+    if _is_duplicate_msg(msg.id, "cmd"):
+        return
+
+    logger.info(f"Received /yts command in chat {msg.chat_id} from {msg.from_id}")
+
+    if not _is_dc_admin(bot, accid, msg.from_id):
+        _send(bot, accid, msg.chat_id, "❌ Only the bot administrator can use /yts.")
+        return
+
+    payload = (msg.text or "").strip()
+    video_id = None
+    stripped_payload = payload
+    if payload.startswith("/yts"):
+        stripped_payload = payload[len("/yts"):]
+        if stripped_payload.startswith("_"):
+            stripped_payload = stripped_payload[1:]
+        stripped_payload = stripped_payload.strip()
+
+    if stripped_payload:
+        video_id = _extract_video_id(stripped_payload)
+
+    if not video_id:
+        quote = getattr(msg, "quote", None)
+        quoted_text = getattr(quote, "text", "") if quote else ""
+        if quoted_text:
+            video_id = _extract_video_id(quoted_text)
+
+    if not video_id:
+        _send(bot, accid, msg.chat_id, "Usage: /yts <youtube_url_or_video_id>")
+        return
+
+    t = threading.Thread(target=_run_yts, args=(bot, accid, msg, video_id), daemon=True)
+    t.start()
+
+
 HELP_PRIVATE_NOTE = "\n\n💬 Sent privately because you asked in a group. Use /help@yt there to show it to everyone."
 
 def _get_help_chat_id(bot, accid, msg):
@@ -4124,12 +4597,15 @@ def _stats_reply(bot, accid, event, is_admin):
 
         nav_ok, nav_msg = _cached_status("navidrome", _check_navidrome_status)
         nav_icon = "🟢" if nav_ok else "🔴" if ("error" in nav_msg.lower() or "failed" in nav_msg.lower()) else "⚪"
+        jf_ok, jf_msg = _cached_status("jellyfin", _check_jellyfin_status)
+        jf_icon = "🟢" if jf_ok else "🔴" if ("error" in jf_msg.lower() or "failed" in jf_msg.lower()) else "⚪"
         reply += (
             f"\n💾 **Disk Space (Admin only)**\n"
             f"Free: {free_gb:.1f} GB of {total_gb:.1f} GB ({free_pct:.1f}%)\n"
             f"\n▶️ **YouTube:** {yt_icon} {yt_msg}\n"
             f"🎵 **Yandex Music:** {ym_icon} {ym_msg}\n"
             f"📻 **Navidrome:** {nav_icon} {nav_msg}\n"
+            f"🎞 **Jellyfin:** {jf_icon} {jf_msg}\n"
         )
     _send(bot, accid, event.msg.chat_id, reply)
 
@@ -4209,9 +4685,14 @@ def _get_help_text(bot, accid, from_id, include_status=True):
             nav_ok, nav_msg = _cached_status("navidrome", _check_navidrome_status)
             nav_icon = "🟢" if nav_ok else "🔴" if ("error" in nav_msg.lower() or "failed" in nav_msg.lower()) else "⚪"
             help_text += f"📻 **Navidrome:** {nav_icon} `{nav_msg}`\n"
+            jf_ok, jf_msg = _cached_status("jellyfin", _check_jellyfin_status)
+            jf_icon = "🟢" if jf_ok else "🔴" if ("error" in jf_msg.lower() or "failed" in jf_msg.lower()) else "⚪"
+            help_text += f"🎞 **Jellyfin:** {jf_icon} `{jf_msg}`\n"
         help_text += "\n**Admin Commands:**\n"
         help_text += "/ytms <url> — Save audio to Navidrome library\n"
         help_text += "/ytms_<video_id> — Save audio to Navidrome by ID\n"
+        help_text += f"/yts <url> — Save video to Jellyfin library (up to {YTS_MAX_HEIGHT}p, {YTS_MAX_SECONDS // 60} min, {_format_size(YTS_MAX_BYTES)})\n"
+        help_text += "/yts_<video_id> — Save video to Jellyfin by ID\n"
         help_text += "/transports — Show configured mail relays & stats\n"
         help_text += "/addtransport — Add a backup mail relay\n"
         help_text += "/rmtransport <addr> — Remove a mail relay\n"
@@ -4608,6 +5089,9 @@ def _display_link_info(bot, accid, msg, video_id: str, info: dict, thumb_path: s
     video_url = _make_yt_url(clean_base)
     is_audio_only = bool(AUDIO_ONLY_URL_RE.search(video_url))
     is_admin = _is_dc_admin(bot, accid, msg.from_id)
+    # /yts saves the whole video: no button for a time range or a chapter, none beyond its duration limit
+    yts_btn = (f"💾 /yts_{short_id}" if is_admin and not is_audio_only and start_time is None and end_time is None
+               and 0 < (original_duration or duration or 0) <= YTS_MAX_SECONDS else "")
 
     if chapter:
         track_num = ch_idx + 1
@@ -4636,6 +5120,8 @@ def _display_link_info(bot, accid, msg, video_id: str, info: dict, thumb_path: s
             btn_line = f"{video_btn}   {audio_btn}"
             if nav_btn:
                 btn_line += f"   {nav_btn}"
+            if yts_btn:
+                btn_line += f"\n🎞 {yts_btn}"
             lines = [
                 f"📺 [Video: \"{title}\" - Track {track_num}. {chapter['title']} ({dur_str})]({video_url})",
                 "",
@@ -4674,6 +5160,8 @@ def _display_link_info(bot, accid, msg, video_id: str, info: dict, thumb_path: s
             btn_line = f"{video_btn}   {audio_btn}"
             if nav_btn:
                 btn_line += f"   {nav_btn}"
+            if yts_btn:
+                btn_line += f"\n🎞 {yts_btn}"
             lines = [
                 f"📺 [Video: \"{title}\" ({total_dur_str}, {len(chapters)} tracks)]({video_url})",
                 f"Track 1: {t0} ({range_label})",
@@ -4730,6 +5218,8 @@ def _display_link_info(bot, accid, msg, video_id: str, info: dict, thumb_path: s
             btn_line = f"{video_btn}   {audio_btn}"
             if nav_btn:
                 btn_line += f"   {nav_btn}"
+            if yts_btn:
+                btn_line += f"\n🎞 {yts_btn}"
             lines = [
                 f"📺 [Video: \"{title}\" ({dur_str})]({video_url})",
                 "",
@@ -4916,7 +5406,7 @@ def _clean_leftover_temp_dirs() -> int:
     container keeps its writable layer across restarts (finding L4)."""
     removed = 0
     tmp = tempfile.gettempdir()
-    for prefix in ("ytbot_", "ytms_"):
+    for prefix in ("ytbot_", "ytms_", "yts_"):
         for path in glob.glob(os.path.join(glob.escape(tmp), prefix + "*")):
             try:
                 if os.path.isdir(path):
@@ -5075,6 +5565,8 @@ def on_start(bot, _args):
             icon = "✅" if nav_ok else "⚠️"
             logger.info(f"Navidrome Status: {icon} {nav_msg}")
             print(f"Navidrome Status: {icon} {nav_msg}")
+            jf_ok, jf_msg = _cached_status("jellyfin", _check_jellyfin_status)
+            logger.info(f"Jellyfin Status: {'✅' if jf_ok else '⚠️'} {jf_msg}")
 
         threading.Thread(target=_check_navidrome_on_startup, daemon=True).start()
 

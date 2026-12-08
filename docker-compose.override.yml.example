@@ -1,4 +1,4 @@
-# Example docker-compose.override.yml for Navidrome Music Directory Integration
+# Example docker-compose.override.yml for the Navidrome music folder (/ytms) and the Jellyfin folder (/yts)
 #
 # Copy this file to docker-compose.override.yml to mount your Navidrome music directory
 # into the YT Bot container without modifying the tracked docker-compose.yml:
@@ -10,7 +10,11 @@ services:
     volumes:
       # Mount your host Navidrome music directory to /music inside the container
       - /path/to/your/navidrome/music:/music
+      # Mount the Jellyfin library folder (Shows or Home videos library) to /jellyfin for /yts
+      - /path/to/jellyfin/media/yt:/jellyfin
 
 # The bot runs as BOT_UID (default 10001), not root. For /ytms it must be allowed to write into the
 # music folder: either `chown -R 10001 /path/to/your/navidrome/music`, or set BOT_UID in .env to the
 # uid that owns the folder (the entrypoint only changes ./data, never this mount).
+# The same goes for /yts: the bot user must be able to write /path/to/jellyfin/media/yt, and Jellyfin
+# (another uid) must be able to read what it writes. The bot creates folders 0755 and files 0644.
