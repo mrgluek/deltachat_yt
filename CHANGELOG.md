@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.15.0] - 2026-12-15
+
+### Added
+- **Download by reaction.** React to a link preview (the message with `📼 480p /yt_ID   💿 Opus /ytm_ID`) with 📼, 🎬 or 📹 for the video, or 💿, 🎵 or 🎧 for the audio. It runs the same path as `/yt_ID` / `/ytm_ID` for the person who reacted: the same size and duration limits, yt-dlp queue, rate limit (1 per minute, admin exempt), allowed-bots list, anti-spam and cache. The button's own range (`/yt_ID_10_70`) is kept. Only messages the bot sent that start like a link preview count (a sent file's caption lists "Next" commands and is ignored), the save buttons (`/yts`, `/ytms`, admin only, private chat) are not reactions, the bot's own reactions are ignored, and only newly added reactions count (remove and add again to retry). A second reaction on a preview whose download is still running does nothing and does not use up the rate limit. The event handling follows the WebPreview bot (`ReactionsChanged`, reactions read from core, per-contact "seen" set).
+- **Settings:** `REACTION_VIDEO_EMOJI` (default `📼,🎬,📹`), `REACTION_AUDIO_EMOJI` (default `💿,🎵,🎧`; an empty value turns a reaction off) and `REACTION_EDIT_PREVIEW` (default `1`). `.env.example`, `docker-compose.yml` and the README have them.
+- **Preview edit (switch `REACTION_EDIT_PREVIEW`, default on).** After a reaction-started download, the file is sent as a reply (quote) to the preview, and the preview's text is edited: the used button becomes `✅ 📼 480p (~10.6 MB) sent below ⬇️`, the other buttons (and the admin's save line) stay. With `0` the file is a plain separate message and the preview is not touched. `/yt_ID` and `/ytm_ID` always send a separate message.
+- `tests/test_reactions.py` (real `deltachat2` types) and `tests/e2e_reaction_download.py` (real core and a real chatmail relay, two throwaway accounts; run by hand with `YT_E2E_RELAY=<relay>`).
+
+### Limitation found (real relay, core 2.66)
+- **The preview cannot become the video.** `send_edit_request` takes only new text. Core refuses an empty text and keeps the original attachment, so the thumbnail stays and a file cannot be added, swapped or removed by an edit. The closest working behaviour is the reply plus the edited preview above; deleting the preview for everyone and sending the file alone would "replace" it but also removes the other buttons, so it is not done.
+
 ## [1.14.2] - 2026-12-08
 
 ### Changed
