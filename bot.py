@@ -4390,7 +4390,6 @@ REACTION_AUDIO_EMOJI = _emoji_set("REACTION_AUDIO_EMOJI", "💿,🎵,🎧")
 # replace an attachment, only the text of a sent message). Off: a plain separate message, preview untouched.
 REACTION_EDIT_PREVIEW = _env_bool("REACTION_EDIT_PREVIEW", True)
 
-_PREVIEW_HEADS = ("📺 [Video:", "🎵 [Audio:")
 _VIDEO_CMD_RE = re.compile(r"/yt_\S+")
 _AUDIO_CMD_RE = re.compile(r"/ytm_\S+")
 
@@ -4398,17 +4397,17 @@ _seen_reactions: dict[tuple[int, int], frozenset] = {}
 _seen_reactions_lock = threading.Lock()
 _reaction_jobs: set[tuple[int, str]] = set()
 _reaction_jobs_lock = threading.Lock()
+MAX_REACTION_JOBS = 8          # reaction downloads running or waiting at once; more get a ⏱ reaction
+_preview_edit_lock = threading.Lock()   # video and audio of one preview can finish together
 
 
 def _preview_commands(text: str) -> dict[str, str]:
-    """{"video": "/yt_ID...", "audio": "/ytm_ID..."} listed in a preview message (first of each).
-    Anything that is not a link preview (a sent file's caption also lists "Next" commands) gives {}."""
-    text = text or ""
-    if not text.startswith(_PREVIEW_HEADS):
-        return {}
+    """{"video": "/yt_ID...", "audio": "/ytm_ID..."}: the first of each in `text`. Only ever called on the
+    button line the bot built itself (the title above it comes from the video's page and may contain
+    anything); a reaction later looks the commands up in the database, never in the message text."""
     out = {}
     for kind, rx in (("video", _VIDEO_CMD_RE), ("audio", _AUDIO_CMD_RE)):
-        m = rx.search(text)
+        m = rx.search(text or "")
         if m:
             out[kind] = m.group(0)
     return out
@@ -4416,7 +4415,8 @@ def _preview_commands(text: str) -> dict[str, str]:
 
 def _new_reaction_kinds(msg_id: int, contact_id: int, emojis) -> list[str]:
     """"video"/"audio" for the reactions added since the last event (removing and re-adding works)."""
-    current = frozenset(_norm_reaction(e) for e in (emojis or []))
+    trigger = REACTION_VIDEO_EMOJI | REACTION_AUDIO_EMOJI
+    current = frozenset(e for e in (_norm_reaction(e) for e in (emojis or [])) if e in trigger)
     with _seen_reactions_lock:
         previous = _seen_reactions.get((msg_id, contact_id), frozenset())
         if current:
@@ -4439,22 +4439,24 @@ def _mark_preview_sent(bot, accid, preview_id: int, download_type: str):
     the other buttons stay. Core only edits the text of a message, never its attachment."""
     kind = "audio" if download_type == "audio" else "video"
     try:
-        text = bot.rpc.get_message(accid, preview_id).text or ""
-        token = _preview_commands(text).get(kind)
+        token = (database.get_preview(preview_id) or {}).get(kind)
         if not token:
             return
-        lines = text.split("\n")
-        for i, line in enumerate(lines):
-            if token not in line:
-                continue
-            parts = line.split("   ")
-            for j, part in enumerate(parts):
-                if token in part:
-                    label = part.replace(token, "").strip()
-                    parts[j] = f"✅ {label} sent below ⬇️"
-            lines[i] = "   ".join(parts)
-            break
-        bot.rpc.send_edit_request(accid, preview_id, "\n".join(lines))
+        with _preview_edit_lock:   # read, change, write: two finishing downloads must not undo each other
+            text = bot.rpc.get_message(accid, preview_id).text or ""
+            lines = text.split("\n")
+            # the buttons are the last lines; a title above them may contain anything
+            for i in range(len(lines) - 1, -1, -1):
+                if token not in lines[i]:
+                    continue
+                parts = lines[i].split("   ")
+                for j, part in enumerate(parts):
+                    if token in part:
+                        label = part.replace(token, "").strip()
+                        parts[j] = f"✅ {label} sent below ⬇️"
+                lines[i] = "   ".join(parts)
+                bot.rpc.send_edit_request(accid, preview_id, "\n".join(lines))
+                break
     except Exception as e:
         logger.warning(f"Could not edit preview {preview_id} after the download: {e}")
 
@@ -4469,25 +4471,32 @@ def _run_reaction_download(bot, accid, msg, video_id, download_type, key):
 
 def _handle_download_reaction(bot, accid, chat_id: int, msg_id: int, contact_id: int, kind: str):
     """Start the download listed on a preview, as if `contact_id` had sent /yt_ID or /ytm_ID."""
-    preview = bot.rpc.get_message(accid, msg_id)
-    if preview.from_id != DC_CONTACT_ID_SELF:
-        return
-    token = _preview_commands(preview.text).get(kind)
+    token = (database.get_preview(msg_id) or {}).get(kind)    # only previews the bot itself sent
     if not token:
         return
     download_type = "audio" if kind == "audio" else "video"
-
-    contact = bot.rpc.get_contact(accid, contact_id)
-    if _is_bot_blocked(bot, accid, dc_types.Message({"fromId": contact_id, "isBot": bool(getattr(contact, "is_bot", False))})):
-        return
-
     key = (msg_id, download_type)
     with _reaction_jobs_lock:
         if key in _reaction_jobs:
             return  # this preview is already being downloaded
-        _reaction_jobs.add(key)
+        if len(_reaction_jobs) >= MAX_REACTION_JOBS:
+            full = True
+        else:
+            full = False
+            _reaction_jobs.add(key)
+    if full:
+        _react(bot, accid, msg_id, "⏱")
+        return
     started = False
     try:
+        preview = bot.rpc.get_message(accid, msg_id)
+        if preview.from_id != DC_CONTACT_ID_SELF or preview.chat_id != chat_id:
+            return
+        contact = bot.rpc.get_contact(accid, contact_id)
+        if getattr(contact, "is_blocked", False):
+            return
+        if _is_bot_blocked(bot, accid, dc_types.Message({"fromId": contact_id, "isBot": bool(getattr(contact, "is_bot", False))})):
+            return
         prefix = "/ytm" if download_type == "audio" else "/yt"
         payload = token[len(prefix):].lstrip("_").strip()
         video_id = _extract_video_id(payload) if payload else None
@@ -4516,6 +4525,8 @@ def on_reactions_changed(bot, accid, event):
     if not (REACTION_VIDEO_EMOJI or REACTION_AUDIO_EMOJI):
         return
     try:
+        if database.get_preview(event.msg_id) is None:
+            return      # not one of our previews: no RPC, nothing remembered
         reactions = bot.rpc.get_message_reactions(accid, event.msg_id)
         by_contact = (reactions.get("reactions_by_contact") if isinstance(reactions, dict) else None) or {}
         emojis = by_contact.get(event.contact_id)
@@ -5526,7 +5537,14 @@ def _display_link_info(bot, accid, msg, video_id: str, info: dict, thumb_path: s
     if save_line:
         lines.append(save_line)
 
-    _send(bot, accid, msg.chat_id, "\n".join(lines), file=thumb_path)
+    sent_id = _send(bot, accid, msg.chat_id, "\n".join(lines), file=thumb_path)
+    if sent_id:
+        try:
+            # a reaction on this message may start these downloads (see "Emoji reactions on a preview")
+            cmds = _preview_commands(btn_line)
+            database.add_preview(sent_id, cmds.get("video"), cmds.get("audio"))
+        except Exception as e:
+            logger.warning(f"Could not remember preview {sent_id}: {e}")
 
 
 _cache_trim_lock = threading.Lock()
