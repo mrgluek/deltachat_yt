@@ -57,6 +57,17 @@ def init_db():
                 )
             ''')
             
+            # Link previews the bot sent: message id -> the /yt_ and /ytm_ commands of its buttons
+            # (a reaction is only honoured on these, never on text parsed back out of a message)
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS previews (
+                    msg_id INTEGER PRIMARY KEY,
+                    video_cmd TEXT,
+                    audio_cmd TEXT,
+                    created_at INTEGER DEFAULT (strftime('%s','now'))
+                )
+            ''')
+
             # URL shortener for full links (to keep commands clickable)
             cursor.execute('''
                 CREATE TABLE IF NOT EXISTS url_map (
@@ -294,6 +305,7 @@ def cleanup_old_records(retention_days: int = 30) -> dict[str, int]:
             counts["info_cache"] = cursor.rowcount
             cursor.execute("DELETE FROM greeted WHERE created_at < ?", (greeted_cutoff,))
             counts["greeted"] = cursor.rowcount
+            cursor.execute("DELETE FROM previews WHERE created_at < ?", (now - 2 * 86400,))
             conn.commit()
             return counts
         finally:
@@ -323,6 +335,33 @@ def get_admin_fingerprint():
 def set_admin_fingerprint(fp):
     """Set the admin DC fingerprint."""
     set_config("admin_dc_fingerprint", fp)
+
+def add_preview(msg_id: int, video_cmd: str | None, audio_cmd: str | None):
+    """Remember the download commands of a preview message the bot sent."""
+    if not (video_cmd or audio_cmd):
+        return
+    with _lock:
+        conn = _connect()
+        try:
+            conn.execute("INSERT OR REPLACE INTO previews (msg_id, video_cmd, audio_cmd) VALUES (?, ?, ?)",
+                         (msg_id, video_cmd or "", audio_cmd or ""))
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def get_preview(msg_id: int) -> dict | None:
+    """{"video": cmd, "audio": cmd} (only the ones that exist) of a preview the bot sent, else None."""
+    with _lock:
+        conn = _connect()
+        try:
+            row = conn.execute("SELECT video_cmd, audio_cmd FROM previews WHERE msg_id = ?", (msg_id,)).fetchone()
+        finally:
+            conn.close()
+    if not row:
+        return None
+    return {k: v for k, v in (("video", row[0]), ("audio", row[1])) if v}
+
 
 def add_url_mapping(short_id: str, url: str):
     """Store a mapping between a short ID (hash) and a full URL."""

@@ -17,6 +17,7 @@ A simple Delta Chat bot that downloads YouTube videos and audio via `yt-dlp`. De
 - **YouTube Music Optimization:** Automatically hides the video download button (`/yt`) for `music.youtube.com` links to treat them as audio-only. Automatically retries downloads and metadata fetches in cookie-less guest mode if cookie-based attempts fail (e.g., due to PO Token blocks or expired cookies).
 - **Auto-Detection:** Automatically detects links in chat and provides download options with **video thumbnails** and estimated file sizes.
 - **Fast Commands:** Use `/yt_VIDEOID` or `/ytm_VIDEOID` (for YouTube) or `/yt URL` (generic) for quick downloads.
+- **Download by reaction:** react to a link preview with 📼 (also 🎬 📹) for the video or 💿 (also 🎵 🎧) for the audio, the same as tapping `/yt_ID` or `/ytm_ID`: same limits, queue, rate limit and permissions (the save buttons stay admin-only and are not reactions). The bot's own reactions and a second reaction on a download that is already running are ignored. The file comes as a reply to the preview and the preview is edited: the button you used becomes "✅ 📼 480p … sent below ⬇️", the other buttons stay. Delta Chat cannot replace the attachment of a sent message (an edit changes only its text), so the video cannot take the preview's place. Settings: `REACTION_VIDEO_EMOJI`, `REACTION_AUDIO_EMOJI`, `REACTION_EDIT_PREVIEW`.
 - **Visual Progress:** Uses message reactions to show status:
   - ⏳ : Downloading started.
   - ⌛ : Downloaded, sending to chat.
@@ -288,6 +289,8 @@ If the scan call fails, the file is still saved and the reply says so; real-time
 | `BACKUP_PROXY` | Fallback proxy if the primary connection or cookies fail. | *(empty)* |
 | `YANDEX_TOKEN` | Token for high-quality Yandex Music tracks. | *(empty)* |
 | `MAX_CONCURRENT_YTDLP` | `yt-dlp` runs at the same time (downloads and link previews). | `5` |
+| `REACTION_VIDEO_EMOJI` / `REACTION_AUDIO_EMOJI` | Emoji (comma-separated) that start the video / audio download when someone reacts to a link preview. Empty turns that reaction off. | `📼,🎬,📹` / `💿,🎵,🎧` |
+| `REACTION_EDIT_PREVIEW` | `1`: a reaction-started download is sent as a reply to the preview and the preview is edited. `0`: a plain separate message, preview untouched. `/yt_ID` always sends a separate message. | `1` |
 | `BOT_UID` / `BOT_GID` | User the container runs the bot as (see "Container user and permissions"). | `10001` / same as uid |
 | `BLOCKED_NETS` | Extra addresses or networks the bot must never connect to: the host's own public IPs, other services reachable from the container (comma-separated). Private, loopback, link-local, CGNAT and Docker ranges are always blocked. | *(empty)* |
 | `JELLYFIN_URL` / `JELLYFIN_API_KEY` | Jellyfin address and API key for the library scan after `/yts` (optional). | *(empty)* |

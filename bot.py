@@ -21,7 +21,8 @@ import secrets
 import signal
 import socket
 
-from deltachat2 import events, MsgData
+from deltachat2 import events, types as dc_types, MsgData, EventType
+from deltachat2.events import RawEvent
 from deltabot_cli import BotCli
 
 import database
@@ -32,7 +33,7 @@ import transports_view
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("yt_bot")
 
-VERSION = "1.14.2"
+VERSION = "1.15.0"
 # Attachments over 64 KB are not downloaded automatically. Not 1 byte: the core then also defers
 # every plain text message (commands, links) to a one-by-one "download later", which delays replies.
 DOWNLOAD_LIMIT = 65536
@@ -1073,11 +1074,13 @@ def _is_rate_limited(bot, accid, from_id) -> bool:
         return False
 
 
-def _send(bot, accid, chat_id, text, file=None):
+def _send(bot, accid, chat_id, text, file=None, quoted_message_id=None):
     """Send a message and track transport stats."""
     msg_data = MsgData(text=text)
     if file:
         msg_data.file = file
+    if quoted_message_id:
+        msg_data.quoted_message_id = quoted_message_id
         
     try:
         msg_id = bot.rpc.send_msg(accid, chat_id, msg_data)
@@ -3372,12 +3375,12 @@ async def _do_ytms(bot, accid, msg, video_id: str):
             _processing.discard(process_key)
 
 
-def _run_download(bot, accid, msg, video_id: str, download_type: str):
+def _run_download(bot, accid, msg, video_id: str, download_type: str, edit_preview: bool = False):
     """Run download in a background thread with its own event loop."""
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     try:
-        loop.run_until_complete(_do_download(bot, accid, msg, video_id, download_type))
+        loop.run_until_complete(_do_download(bot, accid, msg, video_id, download_type, edit_preview))
     finally:
         loop.close()
 
@@ -3942,8 +3945,9 @@ def _check_disk_space(bot, accid, msg) -> bool:
 _processing = set()
 _processing_lock = threading.Lock()
 
-async def _do_download(bot, accid, msg, video_id: str, download_type: str):
-    """Actual download + send logic."""
+async def _do_download(bot, accid, msg, video_id: str, download_type: str, edit_preview: bool = False):
+    """Actual download + send logic. `edit_preview`: `msg` is a preview message the user reacted to;
+    after the file is sent the preview is edited to say so (see _mark_preview_sent)."""
     chat_id = msg.chat_id
     req_msg_id = msg.id
 
@@ -3995,7 +3999,7 @@ async def _do_download(bot, accid, msg, video_id: str, download_type: str):
         cache_path = _find_cached_file(video_id, download_type)
         if cache_path:
             os.utime(cache_path, None)
-            await _send_from_cache(bot, accid, msg, video_id, download_type, cache_path)
+            await _send_from_cache(bot, accid, msg, video_id, download_type, cache_path, None, edit_preview)
             return
     
         # 3. Fetch info to know duration for audio strategy
@@ -4024,7 +4028,7 @@ async def _do_download(bot, accid, msg, video_id: str, download_type: str):
                         _send(bot, accid, chat_id, "ℹ️ This video was already sent to this chat recently. Scroll up! 👆")
                     return
     
-                await _send_from_cache(bot, accid, msg, video_id, download_type, cache_path, info)
+                await _send_from_cache(bot, accid, msg, video_id, download_type, cache_path, info, edit_preview)
                 return
     
             # ⏳ React: downloading
@@ -4164,7 +4168,7 @@ async def _do_download(bot, accid, msg, video_id: str, download_type: str):
                     if os.path.exists(lrc_candidate):
                         shutil.move(lrc_candidate, os.path.join(CACHE_DIR, f"{safe_cache_id}.lrc"))
                     
-                    await _send_from_cache(bot, accid, msg, video_id, download_type, cache_path, info)
+                    await _send_from_cache(bot, accid, msg, video_id, download_type, cache_path, info, edit_preview)
                     return
     
                 finally:
@@ -4178,7 +4182,7 @@ async def _do_download(bot, accid, msg, video_id: str, download_type: str):
             _processing.discard(process_key)
 
 
-async def _send_from_cache(bot, accid, msg, video_id, download_type, filepath, info=None):
+async def _send_from_cache(bot, accid, msg, video_id, download_type, filepath, info=None, edit_preview: bool = False):
     """Send a file from the cache to the chat."""
     chat_id = msg.chat_id
     req_msg_id = msg.id
@@ -4293,7 +4297,14 @@ async def _send_from_cache(bot, accid, msg, video_id, download_type, filepath, i
                         nav_cmd = f"/ytms_{short_id}_{next_s}_{next_e}"
                         caption += f"\n💿💾 Save to Navidrome {nav_cmd}"
 
-    _send(bot, accid, chat_id, caption, file=filepath)
+    if edit_preview:
+        # Core cannot swap the attachment of a sent message, so the file is a reply to the preview
+        # and the preview's own text is edited afterwards.
+        sent_id = _send(bot, accid, chat_id, caption, file=filepath, quoted_message_id=req_msg_id)
+        if sent_id is not None:
+            _mark_preview_sent(bot, accid, req_msg_id, download_type)
+    else:
+        _send(bot, accid, chat_id, caption, file=filepath)
 
     logger.info(f"Successfully sent {download_type} '{title}' (duration={dur_str}, size={size_str}, format={ext}) to chat {chat_id}")
 
@@ -4349,6 +4360,182 @@ def _handle_download_command(bot, accid, event, download_type: str, payload: str
 
     t = threading.Thread(target=_run_download, args=(bot, accid, msg, video_id, download_type), daemon=True)
     t.start()
+
+
+# ── Emoji reactions on a preview ──
+# React to a link's preview with 📼 (video) or 💿 (audio) instead of typing /yt_ID or /ytm_ID.
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = (os.getenv(name) or "").strip().lower()
+    if not raw:
+        return default
+    return raw not in ("0", "false", "no", "off")
+
+
+def _norm_reaction(emoji: str) -> str:
+    return (emoji or "").replace("\ufe0f", "").strip()
+
+
+def _emoji_set(name: str, default: str) -> frozenset:
+    raw = os.environ.get(name)
+    if raw is None:
+        raw = default
+    return frozenset(e for e in (_norm_reaction(x) for x in raw.replace(" ", ",").split(",")) if e)
+
+
+# Setting a list to an empty value turns that reaction off.
+REACTION_VIDEO_EMOJI = _emoji_set("REACTION_VIDEO_EMOJI", "📼,🎬,📹")
+REACTION_AUDIO_EMOJI = _emoji_set("REACTION_AUDIO_EMOJI", "💿,🎵,🎧")
+# Deliver a reaction-started download as a reply to the preview and edit the preview (core cannot
+# replace an attachment, only the text of a sent message). Off: a plain separate message, preview untouched.
+REACTION_EDIT_PREVIEW = _env_bool("REACTION_EDIT_PREVIEW", True)
+
+_VIDEO_CMD_RE = re.compile(r"/yt_\S+")
+_AUDIO_CMD_RE = re.compile(r"/ytm_\S+")
+
+_seen_reactions: dict[tuple[int, int], frozenset] = {}
+_seen_reactions_lock = threading.Lock()
+_reaction_jobs: set[tuple[int, str]] = set()
+_reaction_jobs_lock = threading.Lock()
+MAX_REACTION_JOBS = 8          # reaction downloads running or waiting at once; more get a ⏱ reaction
+_preview_edit_lock = threading.Lock()   # video and audio of one preview can finish together
+
+
+def _preview_commands(text: str) -> dict[str, str]:
+    """{"video": "/yt_ID...", "audio": "/ytm_ID..."}: the first of each in `text`. Only ever called on the
+    button line the bot built itself (the title above it comes from the video's page and may contain
+    anything); a reaction later looks the commands up in the database, never in the message text."""
+    out = {}
+    for kind, rx in (("video", _VIDEO_CMD_RE), ("audio", _AUDIO_CMD_RE)):
+        m = rx.search(text or "")
+        if m:
+            out[kind] = m.group(0)
+    return out
+
+
+def _new_reaction_kinds(msg_id: int, contact_id: int, emojis) -> list[str]:
+    """"video"/"audio" for the reactions added since the last event (removing and re-adding works)."""
+    trigger = REACTION_VIDEO_EMOJI | REACTION_AUDIO_EMOJI
+    current = frozenset(e for e in (_norm_reaction(e) for e in (emojis or [])) if e in trigger)
+    with _seen_reactions_lock:
+        previous = _seen_reactions.get((msg_id, contact_id), frozenset())
+        if current:
+            _seen_reactions[(msg_id, contact_id)] = current
+        else:
+            _seen_reactions.pop((msg_id, contact_id), None)
+        if len(_seen_reactions) > 2000:
+            for k in list(_seen_reactions)[:1000]:
+                _seen_reactions.pop(k, None)
+    kinds = []
+    for e in sorted(current - previous):
+        kind = "video" if e in REACTION_VIDEO_EMOJI else "audio" if e in REACTION_AUDIO_EMOJI else None
+        if kind and kind not in kinds:
+            kinds.append(kind)
+    return kinds
+
+
+def _mark_preview_sent(bot, accid, preview_id: int, download_type: str):
+    """Edit the preview after its download was delivered: the clicked button becomes "✅ ... sent",
+    the other buttons stay. Core only edits the text of a message, never its attachment."""
+    kind = "audio" if download_type == "audio" else "video"
+    try:
+        token = (database.get_preview(preview_id) or {}).get(kind)
+        if not token:
+            return
+        with _preview_edit_lock:   # read, change, write: two finishing downloads must not undo each other
+            text = bot.rpc.get_message(accid, preview_id).text or ""
+            lines = text.split("\n")
+            # the buttons are the last lines; a title above them may contain anything
+            for i in range(len(lines) - 1, -1, -1):
+                if token not in lines[i]:
+                    continue
+                parts = lines[i].split("   ")
+                for j, part in enumerate(parts):
+                    if token in part:
+                        label = part.replace(token, "").strip()
+                        parts[j] = f"✅ {label} sent below ⬇️"
+                lines[i] = "   ".join(parts)
+                bot.rpc.send_edit_request(accid, preview_id, "\n".join(lines))
+                break
+    except Exception as e:
+        logger.warning(f"Could not edit preview {preview_id} after the download: {e}")
+
+
+def _run_reaction_download(bot, accid, msg, video_id, download_type, key):
+    try:
+        _run_download(bot, accid, msg, video_id, download_type, edit_preview=REACTION_EDIT_PREVIEW)
+    finally:
+        with _reaction_jobs_lock:
+            _reaction_jobs.discard(key)
+
+
+def _handle_download_reaction(bot, accid, chat_id: int, msg_id: int, contact_id: int, kind: str):
+    """Start the download listed on a preview, as if `contact_id` had sent /yt_ID or /ytm_ID."""
+    token = (database.get_preview(msg_id) or {}).get(kind)    # only previews the bot itself sent
+    if not token:
+        return
+    download_type = "audio" if kind == "audio" else "video"
+    key = (msg_id, download_type)
+    with _reaction_jobs_lock:
+        if key in _reaction_jobs:
+            return  # this preview is already being downloaded
+        if len(_reaction_jobs) >= MAX_REACTION_JOBS:
+            full = True
+        else:
+            full = False
+            _reaction_jobs.add(key)
+    if full:
+        _react(bot, accid, msg_id, "⏱")
+        return
+    started = False
+    try:
+        preview = bot.rpc.get_message(accid, msg_id)
+        if preview.from_id != DC_CONTACT_ID_SELF or preview.chat_id != chat_id:
+            return
+        contact = bot.rpc.get_contact(accid, contact_id)
+        if getattr(contact, "is_blocked", False):
+            return
+        if _is_bot_blocked(bot, accid, dc_types.Message({"fromId": contact_id, "isBot": bool(getattr(contact, "is_bot", False))})):
+            return
+        prefix = "/ytm" if download_type == "audio" else "/yt"
+        payload = token[len(prefix):].lstrip("_").strip()
+        video_id = _extract_video_id(payload) if payload else None
+        if not video_id:
+            return
+        if _is_rate_limited(bot, accid, contact_id):
+            _react(bot, accid, msg_id, "⏱")
+            return
+        # the same shape as a command message: the preview is the request, the reactor the sender
+        req = dc_types.Message({"id": msg_id, "chatId": preview.chat_id, "fromId": contact_id,
+                                "text": preview.text, "viewtype": "Text"})
+        logger.info(f"Reaction download ({download_type}) of {video_id} on preview {msg_id} by {contact_id}")
+        t = threading.Thread(target=_run_reaction_download, args=(bot, accid, req, video_id, download_type, key), daemon=True)
+        t.start()
+        started = True
+    finally:
+        if not started:
+            with _reaction_jobs_lock:
+                _reaction_jobs.discard(key)
+
+
+@dc_cli.on(RawEvent(EventType.REACTIONS_CHANGED))
+def on_reactions_changed(bot, accid, event):
+    if accid != dc_accid or event.contact_id == DC_CONTACT_ID_SELF:
+        return
+    if not (REACTION_VIDEO_EMOJI or REACTION_AUDIO_EMOJI):
+        return
+    try:
+        if database.get_preview(event.msg_id) is None:
+            return      # not one of our previews: no RPC, nothing remembered
+        reactions = bot.rpc.get_message_reactions(accid, event.msg_id)
+        by_contact = (reactions.get("reactions_by_contact") if isinstance(reactions, dict) else None) or {}
+        emojis = by_contact.get(event.contact_id)
+        if emojis is None:
+            emojis = by_contact.get(str(event.contact_id), [])
+        for kind in _new_reaction_kinds(event.msg_id, event.contact_id, emojis):
+            _handle_download_reaction(bot, accid, event.chat_id, event.msg_id, event.contact_id, kind)
+    except Exception as e:
+        logger.error(f"Error handling reaction on message {event.msg_id}: {e}")
 
 
 # ── Delta Chat command handlers ──
@@ -5350,7 +5537,14 @@ def _display_link_info(bot, accid, msg, video_id: str, info: dict, thumb_path: s
     if save_line:
         lines.append(save_line)
 
-    _send(bot, accid, msg.chat_id, "\n".join(lines), file=thumb_path)
+    sent_id = _send(bot, accid, msg.chat_id, "\n".join(lines), file=thumb_path)
+    if sent_id:
+        try:
+            # a reaction on this message may start these downloads (see "Emoji reactions on a preview")
+            cmds = _preview_commands(btn_line)
+            database.add_preview(sent_id, cmds.get("video"), cmds.get("audio"))
+        except Exception as e:
+            logger.warning(f"Could not remember preview {sent_id}: {e}")
 
 
 _cache_trim_lock = threading.Lock()
