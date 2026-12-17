@@ -185,6 +185,17 @@ YANDEX_PROXY=http://user:password@yandex_proxy_ip:port
 BACKUP_PROXY=http://user:password@backup_proxy_ip:port
 ```
 
+**Order of download attempts (`DOWNLOAD_CONFIG_ORDER`).** By default the bot tries, in this order: the default proxy with cookies, the default proxy without cookies, the backup proxy without cookies, the backup proxy with cookies. Set `DOWNLOAD_CONFIG_ORDER` to a comma list to choose the attempts and their order:
+
+| Name | Proxy used |
+| --- | --- |
+| `default+cookies`, `default` | `PROXY` (`RU_PROXY` / `YANDEX_PROXY` for Russian services; no proxy if none is set) |
+| `direct+cookies`, `direct` | no proxy at all, even when `PROXY` is set |
+| `ru+cookies`, `ru` | `RU_PROXY` (skipped when not set) |
+| `backup+cookies`, `backup` | `BACKUP_PROXY` (skipped when not set) |
+
+A name without `+cookies` sends no cookies. Names that are not in the list are ignored with a warning in the log; `+cookies` names are skipped when `data/cookies.txt` is missing; an empty or unset value keeps the default order. Example: `DOWNLOAD_CONFIG_ORDER=direct+cookies,ru+cookies` tries a direct connection with cookies, then the RU proxy with cookies, and never sends a cookie-less request. The YouTube line of `/status` checks the session through the first of these attempts that uses cookies.
+
 ## Navidrome / Subsonic Integration (`/ytms`)
 
 The bot can save downloaded audio tracks (with all embedded tags and cover art) directly into your Navidrome music library and automatically trigger an instant library scan via the Subsonic REST API.
@@ -287,6 +298,7 @@ If the scan call fails, the file is still saved and the reply says so; real-time
 | `RU_PROXY` | Proxy for Russian platforms (VK, Rutube, Yandex, etc.). | *(empty)* |
 | `YANDEX_PROXY` | Proxy for Yandex Music (takes precedence over `RU_PROXY`). | *(empty)* |
 | `BACKUP_PROXY` | Fallback proxy if the primary connection or cookies fail. | *(empty)* |
+| `DOWNLOAD_CONFIG_ORDER` | Comma list of download attempts and their order, e.g. `direct+cookies,ru+cookies` (see the proxy section). | *(empty = default order)* |
 | `YANDEX_TOKEN` | Token for high-quality Yandex Music tracks. | *(empty)* |
 | `MAX_CONCURRENT_YTDLP` | `yt-dlp` runs at the same time (downloads and link previews). | `5` |
 | `REACTION_VIDEO_EMOJI` / `REACTION_AUDIO_EMOJI` | Emoji (comma-separated) that start the video / audio download when someone reacts to a link preview. Empty turns that reaction off. | `📼,🎬,📹` / `💿,🎵,🎧` |
