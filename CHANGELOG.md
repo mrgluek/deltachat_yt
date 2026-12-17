@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.17.0] - 2026-12-17
+
+### Added
+- **`/cookies` (admin, private chat only): update the YouTube cookies from Delta Chat.** Attach a Netscape `cookies.txt` (browser export, up to 512 KB) to a message in the private chat with the bot and put `/cookies` in the caption. The bot does not replace `data/cookies.txt`; it merges by identity (domain, path, name): every cookie in the upload replaces the stored one or is added, and for each YouTube/Google domain in the upload (`youtube.com`, `google.com` and their subdomains; `.youtube.com` and `youtube.com` count as one) stored cookies of that domain that are not in the upload are removed, so stale session cookies do not stay. Cookies of any other domain (Yandex, Instagram, ...) are not touched. The file must start with the Netscape header and hold at least one valid cookie line, else nothing changes. A 0600 backup `cookies.txt.bak-<time>` is made first (the last 3 are kept), the new file is written through a temporary file and an atomic rename, with mode 600 and the owner of the old file, under the same lock the downloads use. The attachment message is deleted afterwards when possible; the reply gives counts per domain (added, updated, removed, kept) and whether YouTube sees a logged-in session. No cookie value is logged or sent back. Refused for non-admins, in groups and for forwarded messages.
+- Tests: `tests/test_cookies_command.py` (merge rules with realistic multi-service cookie files, backups, mode, lock, refusals, handler with real deltachat2 types).
+
+### Changed
+- The cookie sanitizer's line cleanup is a function of its own (`_sanitize_cookie_text`); behaviour is unchanged.
+
 ## [1.16.1] - 2026-12-17
 
 ### Fixed

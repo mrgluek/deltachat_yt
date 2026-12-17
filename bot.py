@@ -33,7 +33,7 @@ import transports_view
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("yt_bot")
 
-VERSION = "1.16.1"
+VERSION = "1.17.0"
 # Attachments over 64 KB are not downloaded automatically. Not 1 byte: the core then also defers
 # every plain text message (commands, links) to a one-by-one "download later", which delays replies.
 DOWNLOAD_LIMIT = 65536
@@ -1444,11 +1444,19 @@ async def _run_ffmpeg(cmd: list[str], timeout: float = FFMPEG_TIMEOUT):
         return 127, b"", b"ffmpeg could not be started"
 
 
-def _atomic_write(path: str, text: str) -> None:
+def _atomic_write(path: str, text: str, keep_owner: bool = False) -> None:
+    """Write through a temporary file and an atomic rename. The file is 0600 (mkstemp); keep_owner
+    also gives it the uid/gid of the file it replaces, when we are allowed to (root in a container)."""
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), prefix=".cookies-", suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write(text)
+            if keep_owner:
+                try:
+                    old = os.stat(path)
+                    os.fchown(f.fileno(), old.st_uid, old.st_gid)
+                except (OSError, AttributeError):
+                    pass
         os.replace(tmp, path)
     except BaseException:
         try:
@@ -2770,7 +2778,7 @@ def _trigger_subsonic_scan(server_url: str, user: str, password: str = None, tok
         'u': user,
         't': auth_token,
         's': auth_salt,
-        'v': '1.16.1',
+        'v': '1.17.0',
         'c': 'DeltaChatYTBot',
         'f': 'json'
     }
@@ -2800,6 +2808,46 @@ def _trigger_subsonic_scan(server_url: str, user: str, password: str = None, tok
         return False, f"Connection failed: {e}"
 
 
+def _sanitize_cookie_text(raw_text: str) -> str:
+    """The sanitized form of a Netscape cookie file's text: one magic header, domain_specified flags
+    that match the domain, tabs between fields; lines that are not cookies or comments are dropped."""
+    raw_lines = raw_text.splitlines(keepends=True)
+
+    cleaned_lines = ["# Netscape HTTP Cookie File\n"]
+
+    for line in raw_lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+
+        # Skip existing magic headers since we already put one at line 1
+        if stripped.startswith("# Netscape HTTP Cookie File") or stripped.startswith("# HTTP Cookie File"):
+            continue
+
+        prefix = ""
+        cookie_line = line
+        if cookie_line.startswith("#HttpOnly_"):
+            prefix = "#HttpOnly_"
+            cookie_line = cookie_line[len("#HttpOnly_"):]
+        elif cookie_line.startswith("#"):
+            cleaned_lines.append(line if line.endswith("\n") else line + "\n")
+            continue
+
+        parts = cookie_line.rstrip("\r\n").split("\t")
+        if len(parts) < 7:
+            # Fallback if separated by multiple spaces
+            parts = re.split(r'\t+|\s{2,}', cookie_line.rstrip("\r\n"))
+
+        if len(parts) >= 7:
+            domain = parts[0]
+            initial_dot = domain.startswith(".")
+            expected_flag = "TRUE" if initial_dot else "FALSE"
+            parts[1] = expected_flag
+            cleaned_lines.append(prefix + "\t".join(parts) + "\n")
+
+    return "".join(cleaned_lines)
+
+
 def _sanitize_cookies_file(cookies_path: str = COOKIES_PATH) -> bool:
     """
     Sanitize and normalize cookies.txt on disk in-place (see _sanitize_cookies_locked), serialised
@@ -2827,41 +2875,7 @@ def _sanitize_cookies_locked(cookies_path: str) -> bool:
             return True
         with open(cookies_path, 'r', encoding='utf-8', errors='replace') as f:
             raw_text = f.read()
-        raw_lines = raw_text.splitlines(keepends=True)
-
-        cleaned_lines = ["# Netscape HTTP Cookie File\n"]
-
-        for line in raw_lines:
-            stripped = line.strip()
-            if not stripped:
-                continue
-
-            # Skip existing magic headers since we already put one at line 1
-            if stripped.startswith("# Netscape HTTP Cookie File") or stripped.startswith("# HTTP Cookie File"):
-                continue
-
-            prefix = ""
-            cookie_line = line
-            if cookie_line.startswith("#HttpOnly_"):
-                prefix = "#HttpOnly_"
-                cookie_line = cookie_line[len("#HttpOnly_"):]
-            elif cookie_line.startswith("#"):
-                cleaned_lines.append(line if line.endswith("\n") else line + "\n")
-                continue
-
-            parts = cookie_line.rstrip("\r\n").split("\t")
-            if len(parts) < 7:
-                # Fallback if separated by multiple spaces
-                parts = re.split(r'\t+|\s{2,}', cookie_line.rstrip("\r\n"))
-
-            if len(parts) >= 7:
-                domain = parts[0]
-                initial_dot = domain.startswith(".")
-                expected_flag = "TRUE" if initial_dot else "FALSE"
-                parts[1] = expected_flag
-                cleaned_lines.append(prefix + "\t".join(parts) + "\n")
-
-        new_text = "".join(cleaned_lines)
+        new_text = _sanitize_cookie_text(raw_text)
         if new_text != raw_text:
             _atomic_write(cookies_path, new_text)
             st = os.stat(cookies_path)
@@ -2887,6 +2901,160 @@ def _load_cookiejar(cookies_path: str):
         logger.warning(f"Failed to load sanitized cookies from {cookies_path}: {e}")
 
     return jar
+
+
+# ── /cookies: merge an uploaded cookies.txt into data/cookies.txt (admin only) ──
+
+COOKIES_UPLOAD_MAX_BYTES = 512 * 1024   # a browser export with a few hundred cookies is well under 100 KB
+COOKIES_BACKUPS_KEEP = 3
+_GOOGLE_COOKIE_DOMAINS = ("youtube.com", "google.com")
+
+
+class CookieUploadError(ValueError):
+    """The uploaded file cannot be used; the text is safe to show to the admin (no cookie values)."""
+
+
+def _is_google_cookie_domain(domain: str) -> bool:
+    return any(domain == g or domain.endswith("." + g) for g in _GOOGLE_COOKIE_DOMAINS)
+
+
+def _parse_cookie_text(sanitized: str):
+    """Lines of a sanitized cookie file as a list of (key, domain, line): key is (domain, path, name)
+    for a cookie and None for a comment. A cookie line needs 7 tab-separated fields, a name and a
+    numeric expiry; the others raise ValueError(line number) so the caller can count them."""
+    out = []
+    for line in sanitized.splitlines():
+        st = line.strip()
+        if not st:
+            continue
+        body = st[len("#HttpOnly_"):] if st.startswith("#HttpOnly_") else None
+        if body is None:
+            if st.startswith("#"):
+                out.append((None, None, line))
+                continue
+            body = line
+        parts = body.rstrip("\r\n").split("\t")
+        try:
+            if len(parts) < 7 or not parts[0].strip() or not parts[5] or not parts[2].startswith("/"):
+                raise ValueError
+            int(parts[4])
+        except ValueError:
+            out.append(("bad", None, line))
+            continue
+        domain = parts[0].lstrip(".").lower()
+        out.append(((parts[0].lower(), parts[2], parts[5]), domain, line))
+    return out
+
+
+def merge_cookie_texts(old_text: str, upload_text: str):
+    """Merge an uploaded cookie file into the stored one by identity (domain, path, name).
+
+    Every uploaded cookie replaces the stored one with the same identity or is added. For each
+    YouTube/Google domain in the upload (a dotted and an undotted spelling are one domain), stored
+    cookies of that domain that the upload does not have are removed, so stale session cookies do
+    not stay. Cookies of any other domain are left as they are. Returns (new_text, stats) with
+    stats[domain] = {"added", "updated", "removed", "kept"} (counts only, never values)."""
+    up = _parse_cookie_text(_sanitize_cookie_text(upload_text))
+    old = _parse_cookie_text(_sanitize_cookie_text(old_text)) if old_text.strip() else []
+    up_cookies = {}
+    for key, dom, line in up:
+        if key and key != "bad":
+            up_cookies[key] = (dom, line)  # a repeated cookie in the upload: the last one wins
+    if not up_cookies:
+        raise CookieUploadError("no valid cookie lines (7 tab-separated fields: domain, flag, path, secure, expiry, name, value)")
+    purge = {dom for dom, _ in up_cookies.values() if _is_google_cookie_domain(dom)}
+
+    stats: dict = {}
+
+    def st(dom):
+        return stats.setdefault(dom, {"added": 0, "updated": 0, "removed": 0, "kept": 0})
+
+    lines, seen = [], set()
+    for key, dom, line in old:
+        if key is None:
+            lines.append(line)
+        elif key == "bad":
+            continue
+        elif key in up_cookies:
+            if key in seen:
+                continue  # the same identity twice in the stored file: one copy stays
+            seen.add(key)
+            lines.append(up_cookies[key][1])
+            st(dom)["updated"] += 1
+        elif dom in purge:
+            st(dom)["removed"] += 1
+        else:
+            lines.append(line)
+            st(dom)["kept"] += 1
+    for key, (dom, line) in up_cookies.items():
+        if key not in seen:
+            lines.append(line)
+            st(dom)["added"] += 1
+    header = "# Netscape HTTP Cookie File"
+    body = [l for l in lines if not l.strip().startswith(("# Netscape HTTP Cookie File", "# HTTP Cookie File"))]
+    return "\n".join([header] + body) + "\n", stats
+
+
+def _prune_cookie_backups(path: str, keep: int = COOKIES_BACKUPS_KEEP) -> None:
+    d, base = os.path.split(os.path.abspath(path))
+    names = sorted(n for n in os.listdir(d) if n.startswith(base + ".bak-"))
+    for n in names[:-keep] if keep else names:
+        try:
+            os.unlink(os.path.join(d, n))
+        except OSError:
+            pass
+
+
+def apply_cookie_upload(upload_raw: bytes, cookies_path: str = None):
+    """Validate an uploaded cookies.txt and merge it into the stored file, under the cookie lock:
+    timestamped 0600 backup of the old file (the last 3 are kept), then an atomic write that keeps
+    the old file's owner and mode 600. Returns the stats of merge_cookie_texts."""
+    cookies_path = cookies_path or COOKIES_PATH
+    if len(upload_raw) > COOKIES_UPLOAD_MAX_BYTES:
+        raise CookieUploadError(f"the file is larger than {COOKIES_UPLOAD_MAX_BYTES // 1024} KB")
+    if b"\0" in upload_raw:
+        raise CookieUploadError("this is not a text file")
+    text = upload_raw.decode("utf-8", errors="replace")
+    first = next((l.strip() for l in text.lstrip("\ufeff").splitlines() if l.strip()), "")
+    if not (first.startswith("# Netscape HTTP Cookie File") or first.startswith("# HTTP Cookie File")):
+        raise CookieUploadError("the first line is not the Netscape header (# Netscape HTTP Cookie File)")
+    with _cookie_lock:
+        old_text = ""
+        if os.path.exists(cookies_path):
+            with open(cookies_path, "r", encoding="utf-8", errors="replace") as f:
+                old_text = f.read()
+        new_text, stats = merge_cookie_texts(old_text, text.lstrip("\ufeff"))
+        if old_text:
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            bak = f"{cookies_path}.bak-{stamp}"
+            n = 1
+            while os.path.exists(bak):
+                n += 1
+                bak = f"{cookies_path}.bak-{stamp}-{n}"
+            fd = os.open(bak, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(old_text)
+            try:
+                old = os.stat(cookies_path)
+                os.chown(bak, old.st_uid, old.st_gid)
+            except (OSError, AttributeError):
+                pass
+        _atomic_write(cookies_path, new_text, keep_owner=True)
+        st = os.stat(cookies_path)
+        _cookie_sig[cookies_path] = (st.st_mtime_ns, st.st_size)
+        _prune_cookie_backups(cookies_path)
+    return stats
+
+
+def _cookie_stats_text(stats: dict) -> str:
+    own = {d: s for d, s in stats.items() if s["added"] or s["updated"] or s["removed"]}
+    lines = [f"{d}: {s['added']} added, {s['updated']} updated, {s['removed']} removed, {s['kept']} kept"
+             for d, s in sorted(own.items())]
+    other = sum(s["kept"] for d, s in stats.items() if d not in own)
+    others = sorted(d for d, s in stats.items() if d not in own)
+    if others:
+        lines.append(f"unchanged: {other} cookies of {', '.join(others)}")
+    return "\n".join(lines)
 
 
 STATUS_PAGE_MAX_BYTES = 5 * 1024 * 1024
@@ -3132,7 +3300,7 @@ def _check_navidrome_status() -> tuple[bool, str]:
         'u': nav_user,
         't': auth_token,
         's': auth_salt,
-        'v': '1.16.1',
+        'v': '1.17.0',
         'c': 'DeltaChatYTBot',
         'f': 'json'
     }
@@ -4758,6 +4926,69 @@ def yts_command(bot, accid, event):
     t.start()
 
 
+def _cookies_reply(bot, accid, msg):
+    """Merge the attached cookies.txt (see apply_cookie_upload), delete the attachment message and
+    report counts per domain and the YouTube session check. Never logs or sends a cookie value."""
+    path = getattr(msg, "file", None)
+    try:
+        if not path or not os.path.isfile(path):
+            _send(bot, accid, msg.chat_id, "Usage: send your Netscape cookies.txt as an attachment with the caption /cookies "
+                  "(a text file, up to %d KB)." % (COOKIES_UPLOAD_MAX_BYTES // 1024))
+            return
+        if os.path.getsize(path) > COOKIES_UPLOAD_MAX_BYTES:
+            raise CookieUploadError(f"the file is larger than {COOKIES_UPLOAD_MAX_BYTES // 1024} KB")
+        with open(path, "rb") as f:
+            raw = f.read(COOKIES_UPLOAD_MAX_BYTES + 1)
+        stats = apply_cookie_upload(raw)
+    except CookieUploadError as e:
+        logger.info(f"/cookies upload refused: {e}")
+        _send(bot, accid, msg.chat_id, f"❌ Cookies not changed: {e}.")
+        return
+    except Exception as e:
+        logger.error(f"/cookies failed: {type(e).__name__}")
+        _send(bot, accid, msg.chat_id, "❌ Could not update data/cookies.txt. Check the server log.")
+        return
+    deleted = False
+    try:
+        bot.rpc.delete_messages(accid, [msg.id])
+        deleted = True
+    except Exception as e:
+        logger.debug(f"/cookies: could not delete the attachment message: {e}")
+    logger.info("/cookies: merged %d domains" % len(stats))
+    _status_cache.pop("youtube", None)
+    try:
+        ok, detail = _cached_status("youtube", _check_youtube_status)
+    except Exception as e:
+        ok, detail = False, f"check failed ({type(e).__name__})"
+    text = "✅ Cookies merged.\n" + _cookie_stats_text(stats)
+    text += f"\n\n{'🟢' if ok else '🔴'} YouTube: {'logged in' if ok else 'not logged in'} ({detail})"
+    if not deleted:
+        text += "\n\n⚠️ Delete your cookies.txt message from this chat yourself."
+    _send(bot, accid, msg.chat_id, text)
+
+
+@dc_cli.on(events.NewMessage(command="/cookies", is_bot=None))
+def cookies_command(bot, accid, event):
+    if _is_bot_blocked(bot, accid, event.msg):
+        return
+    if accid != dc_accid:
+        return
+    msg = event.msg
+    if _is_duplicate_msg(msg.id, "cmd"):
+        return
+    logger.info(f"Received /cookies command in chat {msg.chat_id} from {msg.from_id}")
+    if getattr(msg, "is_forwarded", False):
+        _send(bot, accid, msg.chat_id, "❌ /cookies does not run on forwarded messages. Send the file yourself.")
+        return
+    if not _is_dc_admin(bot, accid, msg.from_id):
+        _send(bot, accid, msg.chat_id, "❌ Only the bot administrator can use /cookies.")
+        return
+    if not _is_private_chat(bot, accid, msg.chat_id):
+        _send(bot, accid, msg.chat_id, "❌ /cookies works only in a private chat with the bot.")
+        return
+    _spawn(_cookies_reply, bot, accid, msg)
+
+
 HELP_PRIVATE_NOTE = "\n\n💬 Sent privately because you asked in a group. Use /help@yt there to show it to everyone."
 
 def _get_help_chat_id(bot, accid, msg):
@@ -5107,6 +5338,7 @@ def _get_help_text(bot, accid, from_id, include_status=True):
         help_text += "/ytms_<video_id> — Save audio to Navidrome by ID\n"
         help_text += f"/yts <url> — Save video to Jellyfin library (up to {YTS_MAX_HEIGHT}p, {YTS_MAX_SECONDS // 60} min, {_format_size(YTS_MAX_BYTES)})\n"
         help_text += "/yts_<video_id> — Save video to Jellyfin by ID\n"
+        help_text += "/cookies — Attach a Netscape cookies.txt with this caption to update YouTube cookies\n"
         help_text += "/transports — Show configured mail relays & stats\n"
         help_text += "/addtransport — Add a backup mail relay\n"
         help_text += "/rmtransport <addr> — Remove a mail relay\n"

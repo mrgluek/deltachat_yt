@@ -47,6 +47,7 @@ A simple Delta Chat bot that downloads YouTube videos and audio via `yt-dlp`. De
 - `/ytms_<video_id>` - Save audio to Navidrome by ID (Admin only).
 - `/yts <url>` - Save the video to the Jellyfin library (Admin only).
 - `/yts_<video_id>` - Save the video to Jellyfin by ID (Admin only). In a link's listing the admin sees a second line with `Save to Jellyfin /yts_<id>` and `Save to Navidrome /ytms_<id>`, only in a private 1:1 chat.
+- `/cookies` - Merge an attached Netscape `cookies.txt` into the bot's cookies (Admin only, private chat; put `/cookies` in the file's caption).
 - `/stats` - View bot usage statistics, disk space, and service status diagnostics for YouTube, Yandex Music, and Navidrome (Admin only).
 - `/help` - Show help message.
 - `/initadmin` - Claim bot ownership (first time setup).
@@ -156,11 +157,15 @@ To authenticate Yandex Music downloads:
    ```
 
 ### 2. Set Up YouTube Cookies
-Export cookies from your browser (using the **"Get cookies.txt LOCALLY"** browser extension in **Netscape** format) while logged into YouTube. Save this file to the bot's data directory to download age-restricted or VEVO videos:
+Export cookies from your browser (using the **"Get cookies.txt LOCALLY"** browser extension in **Netscape** format) while logged into YouTube, to download age-restricted or VEVO videos.
+
+**With the bot (admin only):** in the private chat with the bot, attach the exported `cookies.txt` to a message and write `/cookies` as its caption. The bot merges the file into `data/cookies.txt` instead of replacing it: uploaded cookies replace or add the stored ones with the same domain, path and name, and for every YouTube/Google domain in the upload the old cookies of that domain that are missing from it are removed. Cookies of other services in the same file (Yandex, Instagram, ...) are not touched. The bot keeps the last 3 backups (`data/cookies.txt.bak-<time>`), deletes your message with the file and answers with counts per domain and whether YouTube sees a logged-in session. It works only in a private chat, only for the admin, and the file must start with `# Netscape HTTP Cookie File` and be at most 512 KB. Sending `/cookies` alone shows the usage.
+
+**By hand (alternative):** save the file to the bot's data directory (this replaces the whole file, so keep cookies of other services in it):
 ```bash
 cp cookies.txt ~/deltachat_yt/data/
 ```
-The bot will load these cookies automatically on startup.
+The bot loads the cookies automatically; no restart is needed.
 
 ### 3. Verify Yandex Music Status
 You can verify if the bot successfully logs in and has an active Yandex Plus subscription using the included diagnostic script:
