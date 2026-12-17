@@ -141,7 +141,7 @@ class TestNavidromeIntegration(unittest.TestCase):
         mock_response.read.return_value = json.dumps({
             "subsonic-response": {
                 "status": "ok",
-                "version": "1.16.1",
+                "version": "1.17.0",
                 "scanStatus": {
                     "scanning": True,
                     "count": 128
@@ -159,7 +159,7 @@ class TestNavidromeIntegration(unittest.TestCase):
         req = mock_urlopen.call_args[0][0]
         self.assertTrue(req.full_url.startswith("https://music.example.com/rest/startScan.view?"))
         self.assertIn("u=admin", req.full_url)
-        self.assertIn("v=1.16.1", req.full_url)
+        self.assertIn("v=1.17.0", req.full_url)
         self.assertIn("f=json", req.full_url)
         self.assertIn("c=DeltaChatYTBot", req.full_url)
 
@@ -170,7 +170,7 @@ class TestNavidromeIntegration(unittest.TestCase):
         mock_response.read.return_value = json.dumps({
             "subsonic-response": {
                 "status": "ok",
-                "version": "1.16.1",
+                "version": "1.17.0",
                 "scanStatus": {
                     "count": 42
                 }
@@ -281,7 +281,7 @@ class TestNavidromeIntegration(unittest.TestCase):
         mock_response.read.return_value = json.dumps({
             "subsonic-response": {
                 "status": "ok",
-                "version": "1.16.1",
+                "version": "1.17.0",
                 "type": "navidrome",
                 "serverVersion": "0.54.5"
             }
