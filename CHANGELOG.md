@@ -11,6 +11,15 @@ All notable changes to this project will be documented in this file.
 ### Changed
 - The cookie sanitizer's line cleanup is a function of its own (`_sanitize_cookie_text`); behaviour is unchanged.
 
+## [1.16.2] - 2026-12-17
+
+### Fixed
+- **Section links (`/yt_ID_start_end`) failed at the first yt-dlp call.** Sections forced `player_client=android,web` (audio sections `android,ios,web`); without cookies and PO tokens those clients return 403 or "Requested format is not available". The audio base download for sections no longer forces them either. Sections now use yt-dlp's default clients like every other download; the mobile clients stay only as the retry for plain downloads.
+- The full download plus local cut fallback now also runs when a section fails with "Requested format is not available" (before: only on ffmpeg exit codes and 403, so this error ended the link). A failed section is not retried with the mobile clients.
+
+### Changed
+- A failed yt-dlp download attempt (video and audio) logs the first 300 characters of its stderr (URL credentials masked).
+
 ## [1.16.1] - 2026-12-17
 
 ### Fixed

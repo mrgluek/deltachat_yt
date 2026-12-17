@@ -1803,6 +1803,19 @@ async def _fetch_video_info_with_fallback(video_id: str, budget: float | None = 
     return info, error, successful_idx
 
 
+def _section_fallback_error(err: str) -> bool:
+    """A failed section download that the full download plus a local cut can answer."""
+    low = err.lower()
+    return "ffmpeg exited with code" in low or "403" in err or "forbidden" in low or "requested format is not available" in low
+
+
+def _log_attempt_failure(kind: str, video_id: str, err: str) -> None:
+    """First 300 characters of yt-dlp's stderr, so the next problem is visible in the log. URL user
+    info (proxy credentials) is removed; cookies are never in stderr."""
+    text = re.sub(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s@]*@", r"\1***@", err or "")
+    logger.warning(f"yt-dlp {kind} attempt failed for {video_id}: {text[:300]}")
+
+
 def _mobile_client_retry_useful(err: str, start_time, end_time) -> bool:
     """Whether a failed yt-dlp run is worth one retry with the mobile player clients.
 
@@ -1812,7 +1825,7 @@ def _mobile_client_retry_useful(err: str, start_time, end_time) -> bool:
     "Requested format is not available", so it is not retried."""
     low = err.lower()
     if start_time is not None or end_time is not None:
-        if "ffmpeg exited with code" in low or "403" in err or "forbidden" in low:
+        if _section_fallback_error(err):
             return False
     return "403" in err or "forbidden" in low or "ffmpeg exited with code" in low or "requested format is not available" in low
 
@@ -1864,12 +1877,11 @@ async def _download_video(video_id: str, output_dir: str, max_height: int = 480,
         "--print-json",
         "-o", out_template,
     ])
-    effective_player_client = player_client
-    if not effective_player_client and (start_time is not None or end_time is not None):
-        effective_player_client = "android,web"
-
-    if effective_player_client:
-        cmd.extend(["--extractor-args", f"youtube:player_client={effective_player_client}"])
+    # yt-dlp's own default clients, sections included: forcing android/ios for sections gives 403 or
+    # "Requested format is not available" without cookies and PO tokens. Mobile clients are only the
+    # retry (player_client passed in).
+    if player_client:
+        cmd.extend(["--extractor-args", f"youtube:player_client={player_client}"])
     
     url = _make_yt_url(video_id)
     active_proxy = _get_active_proxy(url, custom_proxy)
@@ -1881,7 +1893,8 @@ async def _download_video(video_id: str, output_dir: str, max_height: int = 480,
 
         if returncode != 0:
             err = stderr.decode(errors='replace').strip()
-            if (start_time is not None or end_time is not None) and ("ffmpeg exited with code" in err.lower() or "403" in err or "forbidden" in err.lower()):
+            _log_attempt_failure("video", video_id, err)
+            if (start_time is not None or end_time is not None) and _section_fallback_error(err):
                 clean_base = _get_base_video_id(video_id)
                 logger.info(f"Video section download failed for {video_id} ({err[:100]}). Falling back to local trim from base video {clean_base}...")
                 cached_base = _find_cached_file(clean_base, "video")
@@ -2429,7 +2442,7 @@ async def _download_audio(video_id: str, output_dir: str, duration: int, start_t
                             clean_base, base_dir, max(duration, 7200),
                             start_time=None, end_time=None,
                             use_cookies=use_cookies, custom_proxy=custom_proxy,
-                            player_client=player_client or "android,ios,web",
+                            player_client=player_client,
                             for_slicing=True
                         )
                         if base_path and os.path.exists(base_path):
@@ -2588,12 +2601,9 @@ async def _download_audio(video_id: str, output_dir: str, duration: int, start_t
         "--print-json",
         "-o", out_template,
     ])
-    effective_player_client = player_client
-    if not effective_player_client and (start_time is not None or end_time is not None):
-        effective_player_client = "android,ios,web"
-
-    if effective_player_client:
-        cmd.extend(["--extractor-args", f"youtube:player_client={effective_player_client}"])
+    # yt-dlp's default clients, sections included (see _download_video); mobile clients only as the retry
+    if player_client:
+        cmd.extend(["--extractor-args", f"youtube:player_client={player_client}"])
     if pp_args:
         cmd.extend(pp_args)
     
@@ -2607,7 +2617,8 @@ async def _download_audio(video_id: str, output_dir: str, duration: int, start_t
 
         if returncode != 0:
             err = stderr.decode(errors='replace').strip()
-            if (start_time is not None or end_time is not None) and ("ffmpeg exited with code" in err.lower() or "403" in err or "forbidden" in err.lower()):
+            _log_attempt_failure("audio", video_id, err)
+            if (start_time is not None or end_time is not None) and _section_fallback_error(err):
                 clean_base = _get_base_video_id(video_id)
                 logger.info(f"Section download failed for {video_id} ({err[:100]}). Falling back to local trim from base audio {clean_base}...")
                 cached_base = _find_cached_file(clean_base, "audio")
