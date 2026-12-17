@@ -33,7 +33,7 @@ import transports_view
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("yt_bot")
 
-VERSION = "1.15.1"
+VERSION = "1.16.0"
 # Attachments over 64 KB are not downloaded automatically. Not 1 byte: the core then also defers
 # every plain text message (commands, links) to a one-by-one "download later", which delays replies.
 DOWNLOAD_LIMIT = 65536
@@ -1679,8 +1679,35 @@ async def _fetch_video_info(video_id: str, use_cookies: bool = True, custom_prox
         return None, _public_error(e)
 
 
-def _get_fallback_configs(video_id: str = None) -> list[dict]:
-    cookies_exist = os.path.exists(os.path.join("data", "cookies.txt"))
+# Names for DOWNLOAD_CONFIG_ORDER. A name is <proxy>[+cookies]; without "+cookies" the attempt sends none.
+#   default: the proxy the bot would use anyway (PROXY; RU_PROXY / YANDEX_PROXY for Russian services; no proxy if unset)
+#   direct:  no proxy at all, even when PROXY is set
+#   ru:      RU_PROXY (skipped when it is not set)
+#   backup:  BACKUP_PROXY (skipped when it is not set)
+_CONFIG_SOURCES = ("default", "direct", "ru", "backup")
+_CONFIG_NAMES = tuple(n for src in _CONFIG_SOURCES for n in (f"{src}+cookies", src))
+_warned_config_names: set[str] = set()
+
+
+def _parse_config_order(raw: str | None) -> list[str]:
+    """Names from a DOWNLOAD_CONFIG_ORDER value, in order, duplicates dropped. Unknown names are
+    ignored with one warning each. Empty or unset gives [] (= the built-in default order)."""
+    names: list[str] = []
+    for part in (raw or "").split(","):
+        name = part.strip().lower().replace(" ", "")
+        if not name:
+            continue
+        if name not in _CONFIG_NAMES:
+            if name not in _warned_config_names:
+                _warned_config_names.add(name)
+                logger.warning(f"DOWNLOAD_CONFIG_ORDER: ignoring unknown name {name!r} (known: {', '.join(_CONFIG_NAMES)})")
+            continue
+        if name not in names:
+            names.append(name)
+    return names
+
+
+def _default_fallback_configs(video_id: str | None, cookies_exist: bool) -> list[dict]:
     configs = []
     url = _make_yt_url(video_id) if video_id else ""
     is_ru = _is_ru_service_url(url)
@@ -1699,6 +1726,43 @@ def _get_fallback_configs(video_id: str = None) -> list[dict]:
         if cookies_exist:
             configs.append({"use_cookies": True, "proxy": BACKUP_PROXY, "desc": "backup proxy with cookies"})
     return configs
+
+
+def _ordered_fallback_configs(order: list[str], video_id: str | None, cookies_exist: bool) -> list[dict]:
+    configs = []
+    default_cfgs = _default_fallback_configs(video_id, cookies_exist)
+    default_label = default_cfgs[0]["desc"].rsplit(" ", 2)[0]  # e.g. "default proxy", "RU proxy"
+    for name in order:
+        src, _, suffix = name.partition("+")
+        cookies = suffix == "cookies"
+        if cookies and not cookies_exist:
+            continue
+        if src == "default":
+            proxy, label = None, default_label
+        elif src == "direct":
+            proxy, label = "", "direct (no proxy)"
+        elif src == "ru":
+            if not RU_PROXY:
+                continue
+            proxy, label = RU_PROXY, "RU proxy"
+        else:
+            if not BACKUP_PROXY:
+                continue
+            proxy, label = BACKUP_PROXY, "backup proxy"
+        configs.append({"use_cookies": cookies, "proxy": proxy,
+                        "desc": f"{label} {'with' if cookies else 'without'} cookies"})
+    return configs
+
+
+def _get_fallback_configs(video_id: str = None) -> list[dict]:
+    cookies_exist = os.path.exists(os.path.join("data", "cookies.txt"))
+    order = _parse_config_order(os.getenv("DOWNLOAD_CONFIG_ORDER"))
+    if order:
+        configs = _ordered_fallback_configs(order, video_id, cookies_exist)
+        if configs:
+            return configs
+        logger.warning("DOWNLOAD_CONFIG_ORDER leaves no usable configuration (missing proxy or cookies); using the default order")
+    return _default_fallback_configs(video_id, cookies_exist)
 
 
 async def _fetch_video_info_with_fallback(video_id: str, budget: float | None = None,
@@ -2837,6 +2901,27 @@ def _cached_status(name: str, check) -> tuple[bool, str]:
         return result
 
 
+_CHALLENGE_MAX_BODY = 60_000  # the real homepage is several hundred KB; a challenge page is tiny
+
+
+def _is_youtube_challenge(final_url: str, html: str) -> bool:
+    """A real YouTube verification challenge, not the word "captcha" somewhere in the page: a
+    redirect to the consent or /sorry/ pages or to a recaptcha URL, or a small page with a captcha
+    form and none of the normal page config (ytcfg). The full homepage mentions captcha in its JS config."""
+    try:
+        u = urllib.parse.urlsplit(final_url or "")
+    except ValueError:
+        return False
+    host = (u.hostname or "").lower()
+    path = u.path.lower()
+    if host == "consent.youtube.com" or host.startswith("consent.") and host.endswith(".google.com"):
+        return True
+    if path.startswith("/sorry/") or path == "/sorry" or "recaptcha" in path:
+        return True
+    low = html.lower()
+    return len(html) < _CHALLENGE_MAX_BODY and "ytcfg" not in low and ("captcha" in low or "recaptcha" in low)
+
+
 def _check_youtube_status() -> tuple[bool, str]:
     """Check YouTube cookie configuration, authentication, and session status."""
     cookies_path = os.path.join("data", "cookies.txt")
@@ -2855,10 +2940,15 @@ def _check_youtube_status() -> tuple[bool, str]:
     if not login_cookies:
         return False, "Guest mode (cookies loaded, but no active login session tokens found)"
 
-    handlers = [urllib.request.HTTPCookieProcessor(cookie_jar)]
-    active_proxy = PROXY
-    if active_proxy:
-        handlers.append(urllib.request.ProxyHandler({'http': active_proxy, 'https': active_proxy}))
+    # Same path as a download: the first configuration that sends cookies, through the local filtering proxy.
+    cfg = next((c for c in _get_fallback_configs("https://www.youtube.com/") if c["use_cookies"]), None)
+    active_proxy = _get_active_proxy("https://www.youtube.com/", cfg["proxy"] if cfg else None)
+    try:
+        proxy_url = netsafe.local_proxy_url(active_proxy)
+    except ValueError as e:
+        return False, f"Unusable proxy setting ({e})"
+    handlers = [urllib.request.HTTPCookieProcessor(cookie_jar),
+                urllib.request.ProxyHandler({'http': proxy_url, 'https': proxy_url})]
     opener = urllib.request.build_opener(*handlers)
     opener.addheaders = [
         ("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"),
@@ -2875,7 +2965,7 @@ def _check_youtube_status() -> tuple[bool, str]:
             if "The page needs to be reloaded" in html:
                 return False, 'Session EXPIRED or FLAGGED ("The page needs to be reloaded")'
             
-            if "captcha" in html.lower() or "recaptcha" in html.lower() or "consent.youtube.com" in response.geturl():
+            if _is_youtube_challenge(response.geturl(), html):
                 return False, "CAPTCHA / verification challenge required"
 
             # Check if session is logged in
@@ -2914,6 +3004,8 @@ def _check_youtube_status() -> tuple[bool, str]:
     except urllib.error.HTTPError as e:
         if e.code == 403:
             return False, "HTTP 403 Forbidden (Blocked/Rate-limited by YouTube)"
+        if e.code == 429:
+            return False, "CAPTCHA / verification challenge required (HTTP 429 Too Many Requests)"
         if e.code in (301, 302, 303, 307):
             return False, "Session EXPIRED (Redirected to login)"
         return False, f"HTTP Error {e.code}: {e.reason}"

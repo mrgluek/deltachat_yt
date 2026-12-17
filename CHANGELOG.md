@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.16.0] - 2026-12-17
+
+### Added
+- **`DOWNLOAD_CONFIG_ORDER`** sets which download configurations (proxy + cookies) the bot tries and in what order. Names: `default`, `direct`, `ru`, `backup`, each with or without `+cookies` (`direct+cookies,ru+cookies`). `direct` is no proxy at all, `ru` is `RU_PROXY` (before this, `RU_PROXY` was only used for Russian services and never as a YouTube attempt). Unknown names are ignored with one warning each, `+cookies` names are skipped without `data/cookies.txt`, proxies that are not set are skipped, and if nothing usable is left (or the value is empty or unset) the built-in order stays: default with cookies, default without, backup without, backup with. Log lines name the attempt ("RU proxy with cookies"), never the proxy address. In `.env.example`, `docker-compose.yml`, README.
+
+### Fixed
+- **False "CAPTCHA / verification challenge required" in `/status`.** The check looked for the word captcha anywhere in the youtube.com page, but the normal page's JS config contains it (reCAPTCHA settings), so a working cookie session showed as blocked. A challenge now needs a real sign: a redirect to `consent.youtube.com`, a `/sorry/` or recaptcha URL, HTTP 429, or a small page with a captcha form and no `ytcfg`.
+- The same check now goes the way downloads go: through the local filtering proxy and the upstream of the first cookie attempt in the configured order (it used `PROXY` directly before).
+
 ## [1.15.1] - 2026-12-17
 
 ### Changed
