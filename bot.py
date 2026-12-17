@@ -33,7 +33,7 @@ import transports_view
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("yt_bot")
 
-VERSION = "1.16.0"
+VERSION = "1.16.1"
 # Attachments over 64 KB are not downloaded automatically. Not 1 byte: the core then also defers
 # every plain text message (commands, links) to a one-by-one "download later", which delays replies.
 DOWNLOAD_LIMIT = 65536
@@ -1795,6 +1795,20 @@ async def _fetch_video_info_with_fallback(video_id: str, budget: float | None = 
     return info, error, successful_idx
 
 
+def _mobile_client_retry_useful(err: str, start_time, end_time) -> bool:
+    """Whether a failed yt-dlp run is worth one retry with the mobile player clients.
+
+    A failed section download (ffmpeg exit code, 403 on the media URL) is not a player-client problem:
+    ffmpeg fetched the media URL and was refused (typically through a proxy). It has already been
+    answered with the full download plus a local cut, and the mobile clients only turn that into
+    "Requested format is not available", so it is not retried."""
+    low = err.lower()
+    if start_time is not None or end_time is not None:
+        if "ffmpeg exited with code" in low or "403" in err or "forbidden" in low:
+            return False
+    return "403" in err or "forbidden" in low or "ffmpeg exited with code" in low or "requested format is not available" in low
+
+
 async def _download_video(video_id: str, output_dir: str, max_height: int = 480, start_time: int = None, end_time: int = None, use_cookies: bool = True, custom_proxy: str = None, player_client: str = None) -> tuple[str | None, dict | None, str | None]:
     """Download video. Returns (filepath, info_dict, error_string)."""
     safe_id = _get_cache_id(video_id)
@@ -1869,7 +1883,7 @@ async def _download_video(video_id: str, output_dir: str, max_height: int = 480,
                         clean_base, output_dir, max_height,
                         start_time=None, end_time=None,
                         use_cookies=use_cookies, custom_proxy=custom_proxy,
-                        player_client=player_client or "android,ios,web"
+                        player_client=player_client
                     )
                     if base_path and os.path.exists(base_path):
                         cached_base = base_path
@@ -1895,7 +1909,7 @@ async def _download_video(video_id: str, output_dir: str, max_height: int = 480,
                             return None, base_info, f"📦 Video exceeds {MAX_FILESIZE_MB} MB size limit"
                         return sliced_path, base_info, None
 
-            if not player_client and ("403" in err or "forbidden" in err.lower() or "ffmpeg exited with code" in err.lower() or "requested format is not available" in err.lower()):
+            if not player_client and _mobile_client_retry_useful(err, start_time, end_time):
                 logger.info(f"Received 403/format/ffmpeg issue downloading video for {video_id}. Retrying with mobile player_client...")
                 return await _download_video(video_id, output_dir, max_height, start_time, end_time, use_cookies=use_cookies, custom_proxy=custom_proxy, player_client="android,ios,web")
 
@@ -2595,7 +2609,7 @@ async def _download_audio(video_id: str, output_dir: str, duration: int, start_t
                         clean_base, output_dir, duration,
                         start_time=None, end_time=None,
                         use_cookies=use_cookies, custom_proxy=custom_proxy,
-                        player_client=player_client or "android,ios,web"
+                        player_client=player_client
                     )
                     if base_path and os.path.exists(base_path):
                         cached_base = base_path
@@ -2628,7 +2642,7 @@ async def _download_audio(video_id: str, output_dir: str, duration: int, start_t
                         _tag_audio_file(sliced_path, tag_info, webpage_url=_make_yt_url(clean_base))
                         return sliced_path, tag_info, None
 
-            if not player_client and ("403" in err or "forbidden" in err.lower() or "ffmpeg exited with code" in err.lower() or "requested format is not available" in err.lower()):
+            if not player_client and _mobile_client_retry_useful(err, start_time, end_time):
                 logger.info(f"Received 403/format/ffmpeg issue downloading audio for {video_id}. Retrying with mobile player_client...")
                 return await _download_audio(video_id, output_dir, duration, start_time=start_time, end_time=end_time, use_cookies=use_cookies, custom_proxy=custom_proxy, player_client="android,ios,web")
 

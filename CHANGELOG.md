@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.16.1] - 2026-12-17
+
+### Fixed
+- **Section links (`/yt_ID_start_end`, `/ytm_ID_start_end`) through a proxy.** When yt-dlp's ffmpeg is refused on the media URL (`ffmpeg exited with code 251`, 403), the bot falls back to the full download plus a local cut. That fallback forced the mobile player clients (`android,ios,web`), which return no usable formats without cookies or a PO token ("Requested format is not available"), so the fallback failed and the whole link failed. The full download now uses the same player clients as any normal download. A failed section download is also no longer retried with the mobile clients (it is not a player-client problem); a plain 403 or "format not available" on a full download still gets that retry.
+- Tests: `tests/test_section_proxy_fallback.py` (fake yt-dlp and ffmpeg runners; fails on 1.16.0).
+
 ## [1.16.0] - 2026-12-17
 
 ### Added
