@@ -2,6 +2,16 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.15.1] - 2026-12-17
+
+### Changed
+- **yt-dlp 2026.11.23 → 2026.12.12** (newest stable on PyPI; 2026.12.06 is skipped on the way). YouTube fixes in the two releases: reworked player JS handling and `yt-dlp-ejs` 0.9.0, adjusted default player clients, another `web_embedded` fallback, fixed `webpage` and `tv_simply` client extraction, a fixed `player_js_variant` extractor-arg, clear warnings for gated videos, muxed m3u8 formats for livestreams. No Instagram change in either release.
+- **Deno stays at 2.9.8**: yt-dlp 2026.12.12 asks for `deno>=2.9.8` (its pinned extra is exactly 2.9.8), so the Dockerfile pin and checksums are unchanged. No breaking change for how the bot calls yt-dlp: `--js-runtimes deno:<path>`, `--extractor-args youtube:player_client=...`, `--no-config`, `--no-cache-dir` all work as before.
+
+### Checked (macOS venv, Python 3.12, Deno 2.9.8, no cookies, no tokens)
+- YouTube (`dQw4w9WgXcQ`): info and a 360p download (9.1 MB) work, same as 2026.11.23. With `player_client=android,ios,web` (the bot's retry) only 360p comes back and yt-dlp warns about missing SABR/PO-token formats. This was a home IP; a datacenter IP (de2) is gated more often and may still need cookies or a PO token.
+- Instagram reels (`C8mZ5p2Nl5h`, `C-kKKyOvQ3k`, `DEmkqQMNXW1`) and a post: `Instagram sent an empty media response`, identical on 2026.11.23 and 2026.12.12. Instagram refuses these without a logged-in session, so this release does not fix those links. "No video formats found" on Instagram is typically a photo-only post.
+
 ## [1.15.0] - 2026-12-15
 
 ### Added
