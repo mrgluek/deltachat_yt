@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.17.1] - 2026-12-18
+
+### Fixed
+- **Admin contact lookup works on chatmail core 2.71.** Core 2.71 removes `Contact.is_key_contact` (with `Message.show_padlock`, `is_encrypted`, `ChatType.Mailinglist`); the lookup of the admin's key contact read it with the default "no" and skipped every contact, so it always fell back to the address lookup and the fingerprint saved by `/initadmin` was no longer used to pick the admin's device. A missing `is_key_contact` now counts as "key contact" (core 2.71 lists only key contacts); core 2.66 still sends the field and address-only contacts are still skipped. The bot reads none of the other removed fields. The core pin is unchanged.
+- Tests: `tests/test_admin_contact.py` has cases with real `deltachat2` payloads with and without the field.
+
 ## [1.17.0] - 2026-12-17
 
 ### Added

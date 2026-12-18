@@ -33,7 +33,7 @@ import transports_view
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("yt_bot")
 
-VERSION = "1.17.0"
+VERSION = "1.17.1"
 # Attachments over 64 KB are not downloaded automatically. Not 1 byte: the core then also defers
 # every plain text message (commands, links) to a one-by-one "download later", which delays replies.
 DOWNLOAD_LIMIT = 65536
@@ -988,7 +988,8 @@ def admin_key_contact_id(bot, accid):
         try:
             c = bot.rpc.get_contact(accid, cid)
             get_val = c.get if isinstance(c, dict) else (lambda k, d=None, _c=c: getattr(_c, k, d))
-            if (get_val("address") or "").strip().lower() != email or not get_val("is_key_contact", False):
+            # core 2.71 dropped `is_key_contact` (every listed contact is a key contact): absent means yes
+            if (get_val("address") or "").strip().lower() != email or not get_val("is_key_contact", True):
                 continue
             if admin_fp and admin_fp in (_get_contact_fingerprint(bot, accid, cid, c) or "").split(","):
                 return cid
