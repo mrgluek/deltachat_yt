@@ -33,7 +33,7 @@ import transports_view
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("yt_bot")
 
-VERSION = "1.18.0"
+VERSION = "1.18.1"
 # Attachments over 64 KB are not downloaded automatically. Not 1 byte: the core then also defers
 # every plain text message (commands, links) to a one-by-one "download later", which delays replies.
 DOWNLOAD_LIMIT = 65536
@@ -80,6 +80,13 @@ _proc_stats = {"ytdlp_active": 0, "ytdlp_peak": 0, "ytdlp_started": 0, "ffmpeg_s
 YTDLP_DOWNLOAD_TIMEOUT = 300
 YTDLP_INFO_TIMEOUT = 30
 FFMPEG_TIMEOUT = 300
+# Downloads through a proxy channel (PROXY, RU_PROXY, backup). yt-dlp's own defaults are a 20 s socket timeout and
+# 10 retries (about 2.5 minutes of "read timeout" before the next channel is tried), and a connection that trickles
+# data never times out at all, so the bot ends a stalled download itself and moves on to the next channel.
+PROXY_SOCKET_TIMEOUT = 15     # seconds without a byte before yt-dlp counts a failed read
+PROXY_RETRIES = 3             # yt-dlp --retries / --fragment-retries (default 10)
+PROXY_CHUNK_SIZE = "4M"       # YouTube media is read in Range requests of this size (yt-dlp sets none for YouTube)
+PROXY_STALL_SECONDS = 60      # no growth of the download directory this long after data started: kill, next channel
 SLOT_WAIT_DOWNLOAD = 180      # a download that cannot get a yt-dlp slot in 3 min gives up
 SLOT_WAIT_LINK_INFO = 20      # link info is optional: it gives up quickly when the bot is busy
 LINK_INFO_BUDGET = 75         # seconds for all fallback attempts of one link info
@@ -1322,6 +1329,10 @@ class DirTooLarge(Exception):
     """The watched directory grew over its cap and the process group was killed."""
 
 
+class DownloadStalled(Exception):
+    """The watched directory stopped growing for too long mid-download and the process group was killed."""
+
+
 @contextlib.asynccontextmanager
 async def _slot(sem: threading.BoundedSemaphore, wait: float | None):
     """Take a slot of a threading semaphore. The blocking wait is fine here: every download or
@@ -1392,6 +1403,20 @@ def _pot_args() -> list[str]:
     return ["--extractor-args", f"youtubepot-bgutilscript:server_home={BGUTIL_SERVER_HOME}"]
 
 
+def _proxy_download_args(url: str, active_proxy: str | None) -> list[str]:
+    """Network settings for a download through a proxy channel: shorter read timeout, fewer retries, and
+    smaller Range requests for YouTube media, so a dead route fails in about a minute instead of 2.5 and a
+    stalled chunk is re-requested instead of the whole stream hanging. Empty for the direct channel
+    (yt-dlp's defaults stay there: nothing else to fall back to is implied)."""
+    if not active_proxy:
+        return []
+    args = ["--socket-timeout", str(PROXY_SOCKET_TIMEOUT), "--retries", str(PROXY_RETRIES),
+            "--fragment-retries", str(PROXY_RETRIES), "--retry-sleep", "http:1"]
+    if _is_youtube_url(_make_yt_url(url)):
+        args += ["--http-chunk-size", PROXY_CHUNK_SIZE]
+    return args
+
+
 def _tool_env(proxy_url: str | None = None) -> dict:
     """Environment for yt-dlp and ffmpeg: no bot secrets (tokens, passwords), and every proxy variable
     pointing at the local filtering proxy so that child tools cannot go around it."""
@@ -1404,28 +1429,40 @@ def _tool_env(proxy_url: str | None = None) -> dict:
 
 
 async def _run_tool(cmd: list[str], timeout: float, *, env: dict | None = None,
-                    watch_dir: str | None = None, max_dir_bytes: int | None = None):
+                    watch_dir: str | None = None, max_dir_bytes: int | None = None,
+                    stall_seconds: float | None = None):
     """Run a command in its own process group. Returns (returncode, stdout, stderr).
 
     On timeout (or cancellation) the whole group is killed, so ffmpeg and deno children do not
     outlive their yt-dlp (finding M3); the group is also swept after a normal exit. With watch_dir
     the directory size is checked every WATCH_INTERVAL seconds and the group is killed above
     max_dir_bytes, which caps downloads whose size the server never announces (finding M2).
-    Raises asyncio.TimeoutError or DirTooLarge."""
+    With stall_seconds the group is also killed when the directory has not changed for that long after it
+    first grew (the time before the first byte is yt-dlp's own extraction and has its own timeouts).
+    Raises asyncio.TimeoutError, DirTooLarge or DownloadStalled."""
     proc = await asyncio.create_subprocess_exec(
         *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         start_new_session=True, env=env,
     )
-    state = {"oversize": False}
+    state = {"oversize": False, "stalled": False}
     watcher = None
-    if watch_dir and max_dir_bytes:
+    if watch_dir and (max_dir_bytes or stall_seconds):
         baseline = _dir_size(watch_dir)  # files left by an earlier attempt in the same directory do not count
 
         async def _watch():
+            last_size, last_change = baseline, time.monotonic()
             while True:
                 await asyncio.sleep(WATCH_INTERVAL)
-                if _dir_size(watch_dir) - baseline > max_dir_bytes:
+                size = _dir_size(watch_dir)
+                if max_dir_bytes and size - baseline > max_dir_bytes:
                     state["oversize"] = True
+                    _kill_group(proc)
+                    return
+                now = time.monotonic()
+                if size != last_size:
+                    last_size, last_change = size, now
+                elif stall_seconds and last_size != baseline and now - last_change > stall_seconds:
+                    state["stalled"] = True
                     _kill_group(proc)
                     return
         watcher = asyncio.ensure_future(_watch())
@@ -1444,6 +1481,8 @@ async def _run_tool(cmd: list[str], timeout: float, *, env: dict | None = None,
         _kill_group(proc)  # sweep children that outlived their parent
     if state["oversize"]:
         raise DirTooLarge()
+    if state["stalled"]:
+        raise DownloadStalled()
     return proc.returncode, stdout, stderr
 
 
@@ -1604,13 +1643,16 @@ async def _run_ytdlp(cmd: list[str], url: str, *, active_proxy: str | None, use_
         try:
             with _CookieCopy(use_cookies) as ck:
                 full = list(cmd) + _pot_args() + ["--proxy", proxy_url]
+                if watch_dir and not long_transfer:
+                    full += _proxy_download_args(url, active_proxy)
                 if os.path.exists(os.path.join(FFMPEG_GUARD_DIR, "ffprobe")):
                     full += ["--ffmpeg-location", FFMPEG_GUARD_DIR]
                 if ck.path:
                     full += ["--cookies", ck.path]
                 full.append(url)
+                stall = PROXY_STALL_SECONDS if (active_proxy and watch_dir and not long_transfer) else None
                 result = await _run_tool(full, timeout, env=_tool_env(proxy_url),
-                                         watch_dir=watch_dir, max_dir_bytes=max_dir_bytes)
+                                         watch_dir=watch_dir, max_dir_bytes=max_dir_bytes, stall_seconds=stall)
                 ck.commit()
                 return result
         finally:
@@ -2012,6 +2054,9 @@ async def _download_video(video_id: str, output_dir: str, max_height: int = 480,
         return None, info, "Download completed but file not found"
     except asyncio.TimeoutError:
         return None, None, "⏱ Download timed out (5 min limit)"
+    except DownloadStalled:
+        logger.warning(f"Download of {video_id} through a proxy stalled: no data for {PROXY_STALL_SECONDS} s")
+        return None, None, f"⏱ Download stalled (no data for {PROXY_STALL_SECONDS} s)"
     except DirTooLarge:
         logger.warning(f"Video download of {video_id} killed: more than {MAX_VIDEO_DIR_BYTES // (1024 * 1024)} MB on disk")
         return None, None, f"📦 Video exceeds {MAX_FILESIZE_MB} MB size limit"
@@ -2755,6 +2800,9 @@ async def _download_audio(video_id: str, output_dir: str, duration: int, start_t
         return None, info, "Download completed but file not found"
     except asyncio.TimeoutError:
         return None, None, "⏱ Download timed out (5 min limit)"
+    except DownloadStalled:
+        logger.warning(f"Download of {video_id} through a proxy stalled: no data for {PROXY_STALL_SECONDS} s")
+        return None, None, f"⏱ Download stalled (no data for {PROXY_STALL_SECONDS} s)"
     except DirTooLarge:
         logger.warning(f"Audio download of {video_id} killed: more than {dir_cap // (1024 * 1024)} MB on disk")
         return None, None, f"📦 Audio file exceeds {MAX_FILESIZE_MB} MB"
