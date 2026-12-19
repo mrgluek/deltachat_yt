@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import contextlib
+import contextvars
 import urllib.request
 import urllib.error
 import xml.etree.ElementTree as ET
@@ -33,7 +34,7 @@ import transports_view
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("yt_bot")
 
-VERSION = "1.18.1"
+VERSION = "1.19.0"
 # Attachments over 64 KB are not downloaded automatically. Not 1 byte: the core then also defers
 # every plain text message (commands, links) to a one-by-one "download later", which delays replies.
 DOWNLOAD_LIMIT = 65536
@@ -1651,9 +1652,31 @@ async def _run_ytdlp(cmd: list[str], url: str, *, active_proxy: str | None, use_
                     full += ["--cookies", ck.path]
                 full.append(url)
                 stall = PROXY_STALL_SECONDS if (active_proxy and watch_dir and not long_transfer) else None
-                result = await _run_tool(full, timeout, env=_tool_env(proxy_url),
-                                         watch_dir=watch_dir, max_dir_bytes=max_dir_bytes, stall_seconds=stall)
+                kind = _attempt_kind(cmd, long_transfer)
+                channel = _stat_channel.get() or _channel_of(active_proxy, use_cookies)
+                video_id = _stat_video_id(url)
+                started = time.monotonic()
+                try:
+                    result = await _run_tool(full, timeout, env=_tool_env(proxy_url),
+                                             watch_dir=watch_dir, max_dir_bytes=max_dir_bytes, stall_seconds=stall)
+                except asyncio.TimeoutError:
+                    _note_attempt(kind, video_id, channel, "timeout", started)
+                    raise
+                except DownloadStalled:
+                    _note_attempt(kind, video_id, channel, "stall", started)
+                    raise
+                except DirTooLarge:
+                    _note_attempt(kind, video_id, channel, "size", started)
+                    raise
                 ck.commit()
+                rc, out, err = result
+                if rc == 0:
+                    # a run that printed nothing was filtered out by the size or duration limits
+                    filtered = not out and err and _error_class(err.decode(errors="replace")) == "size"
+                    outcome = "size" if filtered else "ok"
+                else:
+                    outcome = _error_class(err.decode(errors="replace"))
+                _note_attempt(kind, video_id, channel, outcome, started)
                 return result
         finally:
             with _proc_stats_lock:
@@ -1787,13 +1810,14 @@ def _default_fallback_configs(video_id: str | None, cookies_exist: bool) -> list
     else:
         proxy_desc = "default proxy"
 
-    configs.append({"use_cookies": True, "proxy": None, "desc": f"{proxy_desc} with cookies" if cookies_exist else f"{proxy_desc} without cookies"})
+    configs.append({"use_cookies": True, "proxy": None, "name": "default+cookies" if cookies_exist else "default",
+                    "desc": f"{proxy_desc} with cookies" if cookies_exist else f"{proxy_desc} without cookies"})
     if cookies_exist:
-        configs.append({"use_cookies": False, "proxy": None, "desc": f"{proxy_desc} without cookies"})
+        configs.append({"use_cookies": False, "proxy": None, "name": "default", "desc": f"{proxy_desc} without cookies"})
     if BACKUP_PROXY:
-        configs.append({"use_cookies": False, "proxy": BACKUP_PROXY, "desc": "backup proxy without cookies"})
+        configs.append({"use_cookies": False, "proxy": BACKUP_PROXY, "name": "backup", "desc": "backup proxy without cookies"})
         if cookies_exist:
-            configs.append({"use_cookies": True, "proxy": BACKUP_PROXY, "desc": "backup proxy with cookies"})
+            configs.append({"use_cookies": True, "proxy": BACKUP_PROXY, "name": "backup+cookies", "desc": "backup proxy with cookies"})
     return configs
 
 
@@ -1818,7 +1842,7 @@ def _ordered_fallback_configs(order: list[str], video_id: str | None, cookies_ex
             if not BACKUP_PROXY:
                 continue
             proxy, label = BACKUP_PROXY, "backup proxy"
-        configs.append({"use_cookies": cookies, "proxy": proxy,
+        configs.append({"use_cookies": cookies, "proxy": proxy, "name": name,
                         "desc": f"{label} {'with' if cookies else 'without'} cookies"})
     return configs
 
@@ -1835,11 +1859,14 @@ def _get_fallback_configs(video_id: str = None) -> list[dict]:
 
 
 async def _fetch_video_info_with_fallback(video_id: str, budget: float | None = None,
-                                          slot_wait: float | None = SLOT_WAIT_DOWNLOAD) -> tuple[dict | None, str | None, int]:
+                                          slot_wait: float | None = SLOT_WAIT_DOWNLOAD,
+                                          count_failure: bool = True) -> tuple[dict | None, str | None, int]:
     """Fetch video metadata with cookie/proxy fallback attempts. Returns (info, error_msg, successful_config_idx).
 
-    budget: stop trying further configurations after this many seconds (link info uses it)."""
+    budget: stop trying further configurations after this many seconds (link info uses it).
+    count_failure=False: a failure is not a lost request (the file is already in the cache; only the caption needs info)."""
     configs = _get_fallback_configs(video_id)
+    _begin_request()
     info = None
     error = None
     successful_idx = 0
@@ -1849,6 +1876,7 @@ async def _fetch_video_info_with_fallback(video_id: str, budget: float | None = 
         if budget is not None and idx > 0 and time.monotonic() - started > budget:
             logger.info(f"Info fetch budget of {budget}s used up for {video_id}; not trying more configurations")
             break
+        _stat_channel.set(cfg.get("name"))
         info, error = await _fetch_video_info(video_id, use_cookies=cfg["use_cookies"], custom_proxy=cfg["proxy"], slot_wait=slot_wait)
         if info:
             successful_idx = idx
@@ -1860,6 +1888,10 @@ async def _fetch_video_info_with_fallback(video_id: str, budget: float | None = 
                 break
             if error and error.startswith("The bot is busy"):
                 break
+    else:
+        if not info and configs and count_failure:
+            _note_all_failed("info", video_id)  # every channel was tried and none answered
+    _stat_channel.set(None)
 
     return info, error, successful_idx
 
@@ -3603,8 +3635,10 @@ async def _do_ytms(bot, accid, msg, video_id: str):
                 filepath = _find_cached_file(video_id, "audio")
                 if not filepath:
                     last_error = None
+                    _begin_request()
                     for idx in range(successful_config_index, len(configs)):
                         cfg = configs[idx]
+                        _stat_channel.set(cfg.get("name"))
                         tmpdir = tempfile.mkdtemp(prefix="ytms_")
                         try:
                             start_time, end_time = _parse_time_param(video_id)
@@ -3634,7 +3668,10 @@ async def _do_ytms(bot, accid, msg, video_id: str):
                                 break
                         finally:
                             shutil.rmtree(tmpdir, ignore_errors=True)
+                            _stat_channel.set(None)
                     if not filepath:
+                        if last_error and not last_error.startswith(BUSY_PREFIX):
+                            _note_all_failed(_kind_of_request("audio", *_parse_time_param(video_id)), video_id)
                         _react(bot, accid, req_msg_id, "❌")
                         _send(bot, accid, chat_id, f"❌ {last_error or 'Download failed'}")
                         return
@@ -4210,18 +4247,23 @@ async def _do_yts(bot, accid, msg, video_id: str):
         dest = None
         extras: list[str] = []
         last_error = None
+        dl_failed = False
         with get_download_lock(video_id + "yts"):
+            _begin_request()
             for idx in range(first_cfg, len(configs)):
                 cfg = configs[idx]
+                _stat_channel.set(cfg.get("name"))
                 tmpdir = tempfile.mkdtemp(prefix="yts_")
                 try:
                     dl_path, dl_info, dl_err = await _download_video_library(
                         video_id, tmpdir, use_cookies=cfg["use_cookies"], custom_proxy=cfg["proxy"])
                     if dl_err:
                         last_error = dl_err
+                        dl_failed = True
                         if dl_err.startswith(_YTS_TERMINAL_PREFIXES):
                             break
                         continue
+                    dl_failed = False
                     if dl_info:
                         info = dl_info
                     refusal = await loop.run_in_executor(
@@ -4238,7 +4280,10 @@ async def _do_yts(bot, accid, msg, video_id: str):
                     break
                 finally:
                     shutil.rmtree(tmpdir, ignore_errors=True)
+                    _stat_channel.set(None)
         if not dest:
+            if dl_failed:
+                _note_all_failed("video", video_id)
             _react(bot, accid, req_msg_id, "❌")
             _send(bot, accid, chat_id, f"❌ {last_error or 'Download failed'}")
             return
@@ -4387,8 +4432,10 @@ async def _do_download(bot, accid, msg, video_id: str, download_type: str, edit_
             _react(bot, accid, req_msg_id, "⏳")
     
             last_error = None
+            _begin_request()
             for idx in range(successful_config_index, len(configs)):
                 cfg = configs[idx]
+                _stat_channel.set(cfg.get("name"))
                 tmpdir = tempfile.mkdtemp(prefix="ytbot_")
                 try:
                     start_time, end_time = _parse_time_param(video_id)
@@ -4495,6 +4542,7 @@ async def _do_download(bot, accid, msg, video_id: str, download_type: str, edit_
                         if idx < len(configs) - 1:
                             logger.info("Retrying with next configuration...")
                             continue
+                        _note_all_failed(_kind_of_request(download_type, start_time, end_time), video_id)
                         _react(bot, accid, req_msg_id, "❌")
                         _send(bot, accid, chat_id, f"❌ {error}")
                         return
@@ -4505,6 +4553,7 @@ async def _do_download(bot, accid, msg, video_id: str, download_type: str, edit_
                         if idx < len(configs) - 1:
                             logger.info("Retrying with next configuration...")
                             continue
+                        _note_all_failed(_kind_of_request(download_type, start_time, end_time), video_id)
                         _react(bot, accid, req_msg_id, "❌")
                         _send(bot, accid, chat_id, f"❌ {last_error}")
                         return
@@ -4525,7 +4574,9 @@ async def _do_download(bot, accid, msg, video_id: str, download_type: str, edit_
     
                 finally:
                     shutil.rmtree(tmpdir, ignore_errors=True)
+                    _stat_channel.set(None)
     
+            _note_all_failed(_kind_of_request(download_type, *_parse_time_param(video_id)), video_id)
             _react(bot, accid, req_msg_id, "❌")
             _send(bot, accid, chat_id, f"❌ {last_error or 'Download failed after retry'}")
             
@@ -4542,7 +4593,7 @@ async def _send_from_cache(bot, accid, msg, video_id, download_type, filepath, i
     _react(bot, accid, req_msg_id, "⌛")
 
     if not info:
-        info, _, _ = await _fetch_video_info_with_fallback(video_id)
+        info, _, _ = await _fetch_video_info_with_fallback(video_id, count_failure=False)
 
     title = (info or {}).get("title", video_id)
     try:
@@ -4722,6 +4773,288 @@ def _env_bool(name: str, default: bool) -> bool:
     if not raw:
         return default
     return raw not in ("0", "false", "no", "off")
+
+
+# ── Channel statistics and admin alerts (1.19.0) ──
+# One row in `channel_attempts` per yt-dlp run (info / video / audio / section) with the channel name from
+# DOWNLOAD_CONFIG_ORDER, the outcome class and the duration. Only the YouTube video id is stored, never a URL,
+# chat, user, proxy or cookie. Reads: the admin block of /stats and the alert checks (one aggregating query each).
+ALERT_ADMIN_ON_ALL_FAILED = _env_bool("ALERT_ADMIN_ON_ALL_FAILED", True)
+ALERT_INTERVAL_MIN = _env_int("ALERT_INTERVAL_MIN", 30)
+try:
+    ALERT_CHANNEL_SUCCESS_MIN = min(100.0, max(0.0, float(os.getenv("ALERT_CHANNEL_SUCCESS_MIN") or 0)))
+except ValueError:
+    ALERT_CHANNEL_SUCCESS_MIN = 0.0
+ALERT_CHANNEL_MIN_ATTEMPTS = 5          # fewer attempts in the last hour say nothing about a channel
+ALERT_SOFT_CHECK_SECONDS = 300          # the soft (success rate) check runs at most this often, after a failed attempt
+
+_stat_channel: contextvars.ContextVar = contextvars.ContextVar("stat_channel", default=None)
+# Outcome classes of the attempts of the request in progress (memory only, no database): the verdict
+# "every channel failed" is made from the whole set, not from the last channel's error.
+_req_outcomes: contextvars.ContextVar = contextvars.ContextVar("req_outcomes", default=None)
+
+
+def _begin_request() -> None:
+    _req_outcomes.set([])
+
+# Parallel to _PUBLIC_ERRORS (same order): the class of each known yt-dlp error.
+_PUBLIC_ERROR_CLASSES = ("private", "unavailable", "signin", "unsupported", "live", "members", "copyright")
+# Failures that say nothing about the channel: the video itself cannot be had. They are left out of the
+# success rate and never make an "all routes failed" alert.
+VIDEO_LEVEL_CLASSES = frozenset({"private", "unavailable", "unsupported", "live", "members", "copyright", "size"})
+
+
+def _error_class(text) -> str:
+    """Outcome class of a raw yt-dlp error or of a user-facing error text, from the existing
+    classification (_PUBLIC_ERRORS) plus stall, timeout, size limits, 403 and the rest as 'other'."""
+    low = str(text or "").lower()
+    if not low:
+        return "other"
+    if "download stalled" in low:
+        return "stall"
+    if "timed out" in low or "timeout" in low:
+        return "timeout"
+    if low.startswith(BUSY_PREFIX.lower()):
+        return "busy"
+    if "no video in this post" in low:
+        return "unsupported"
+    # YouTube limiting an address or a region says something about the channel, not about the video; these
+    # texts also contain "video unavailable", so they come before the known-error table
+    if "sign in" not in low and ("try again later" in low or "rate-limited" in low or "rate limit" in low or "too many requests" in low):
+        return "ratelimit"
+    if "in your country" in low or "country/region" in low:
+        return "geo"
+    for (needles, _msg), cls in zip(_PUBLIC_ERRORS, _PUBLIC_ERROR_CLASSES):
+        if any(n in low for n in needles):
+            return cls
+    for (_needles, msg), cls in zip(_PUBLIC_ERRORS, _PUBLIC_ERROR_CLASSES):
+        if msg.lower() in low:  # the fixed user-facing text of a known error
+            return cls
+    if "exceeds" in low or "size limit" in low or "longer than" in low or "filesize" in low or "does not pass filter" in low:
+        return "size"
+    if "http error 403" in low or "forbidden" in low:
+        return "forbidden"
+    return "other"
+
+
+def _attempt_kind(cmd: list[str], long_transfer: bool) -> str:
+    if "--dump-json" in cmd:
+        return "info"
+    if "--download-sections" in cmd:
+        return "section"
+    if "-x" in cmd:
+        return "audio"
+    return "video"
+
+
+def _stat_video_id(url: str) -> str:
+    m = YT_URL_RE.search(url or "")
+    return m.group(1) if m else ""
+
+
+def _channel_of(active_proxy, use_cookies: bool) -> str:
+    """Channel name when the caller did not set one (a direct call outside the fallback loops)."""
+    src = "direct" if not active_proxy else "ru" if active_proxy == RU_PROXY else "backup" if active_proxy == BACKUP_PROXY else "default"
+    return f"{src}+cookies" if use_cookies else src
+
+
+def _note_attempt(kind: str, video_id: str, channel: str, outcome: str, started: float) -> None:
+    """One INSERT for the attempt; a failure of the statistics never reaches the download."""
+    seen = _req_outcomes.get()
+    if seen is not None:
+        seen.append(outcome)
+    try:
+        database.add_channel_attempt(channel, kind, outcome, int((time.monotonic() - started) * 1000), video_id)
+    except Exception as e:
+        logger.debug(f"channel statistics: could not record an attempt: {type(e).__name__}")
+        return
+    if outcome != "ok" and outcome not in VIDEO_LEVEL_CLASSES and outcome != "busy":
+        _maybe_soft_alert()
+
+
+def _all_failed_verdict(outcomes) -> bool:
+    """True when the request failed because of the channels: at least one attempt failed for a channel reason
+    and no channel gave a verdict about the video itself (private, unavailable, size, ...). A request with no
+    attempts at all (Yandex without a token, bot busy) is not a channel failure either."""
+    if not outcomes or any(o in VIDEO_LEVEL_CLASSES for o in outcomes):
+        return False
+    return any(o != "ok" and o != "busy" for o in outcomes)
+
+
+def _note_all_failed(kind: str, video_id: str) -> None:
+    """Every channel failed for this request: one row and, if allowed, the alert to the admin.
+    Only YouTube requests count (other sites fail for their own reasons) and only by the attempt set."""
+    try:
+        outcomes = _req_outcomes.get()
+        vid = _stat_video_id(_make_yt_url(video_id)) if video_id else ""
+        if not vid or not _all_failed_verdict(outcomes):
+            return
+        database.add_channel_attempt("*", kind, "all_failed", 0, vid)
+    except Exception as e:
+        logger.debug(f"channel statistics: could not record a failed request: {type(e).__name__}")
+        return
+    if ALERT_ADMIN_ON_ALL_FAILED:
+        _spawn(_alert_all_failed)
+
+
+def _kind_of_request(download_type: str, start_time, end_time) -> str:
+    return "section" if (start_time is not None or end_time is not None) else download_type
+
+
+_alert_lock = threading.Lock()
+_alert_state = {"all": 0.0, "soft_check": 0.0, "soft": {}}
+
+
+def _notify_admin(text: str) -> bool:
+    """Message to the admin's private chat, like the other admin notices."""
+    b, accid = dc_bot_instance, dc_accid
+    if b is None or accid is None:
+        return False
+    try:
+        admin_contact = admin_key_contact_id(b, accid)
+        if not admin_contact:
+            return False
+        admin_chat = b.rpc.create_chat_by_contact_id(accid, admin_contact)
+        return _send(b, accid, admin_chat, text) is not None
+    except Exception as e:
+        logger.error(f"Failed to alert the admin: {e}")
+        return False
+
+
+def _pct(part: int, whole: int) -> int:
+    return int(part * 100 / whole + 0.5)
+
+
+def _reasons_text(outcomes: dict, top: int = 3) -> str:
+    items = sorted(((n, o) for o, n in outcomes.items() if o not in ("ok", "all_failed")), reverse=True)[:top]
+    return ", ".join(f"{o} {n}" for n, o in items)
+
+
+def _alert_all_failed(now: float | None = None) -> bool:
+    """At most one message per ALERT_INTERVAL_MIN; it counts the failed requests since the previous
+    message and lists the reasons per channel. Returns whether a message was sent."""
+    now = time.time() if now is None else now
+    interval = ALERT_INTERVAL_MIN * 60
+    with _alert_lock:
+        last = _alert_state["all"]
+        if now - last < interval:
+            return False
+        _alert_state["all"] = now
+    ok = False
+    try:
+        ok = _alert_all_failed_send(last, now, interval)
+    finally:
+        if not ok:
+            with _alert_lock:  # not sent: the next failure may try again
+                if _alert_state["all"] == now:
+                    _alert_state["all"] = max(last, now - interval + 60)  # try again in a minute
+    return ok
+
+
+def _alert_all_failed_send(last: float, now: float, interval: float) -> bool:
+    since = last if last else now - interval
+    counts = database.channel_outcome_counts(int(since), int(now) + 1)
+    failed = sum(n for ch, o, n in counts if ch == "*" and o == "all_failed")
+    per_channel: dict[str, dict] = {}
+    for ch, o, n in counts:
+        if ch != "*" and o != "ok":
+            per_channel.setdefault(ch, {})[o] = n
+    mins = max(1, int(round((now - since) / 60)))
+    lines = [f"🚨 All download routes failed: {failed} request{'s' if failed != 1 else ''} in the last {mins} min."]
+    for ch in sorted(per_channel):
+        lines.append(f"• {ch}: {_reasons_text(per_channel[ch])}")
+    lines.append("Details: /stats in this chat.")
+    return _notify_admin("\n".join(lines))
+
+
+def _maybe_soft_alert() -> None:
+    if ALERT_CHANNEL_SUCCESS_MIN <= 0:
+        return
+    now = time.time()
+    with _alert_lock:
+        if now - _alert_state["soft_check"] < ALERT_SOFT_CHECK_SECONDS:
+            return
+        _alert_state["soft_check"] = now
+    _spawn(_alert_low_success, now)
+
+
+def _alert_low_success(now: float | None = None) -> bool:
+    """Soft alert: a channel with >= 5 attempts in the last hour and a success rate below the threshold.
+    Video-level failures (private, unavailable, size...) are not counted. Each channel at most once per interval."""
+    if ALERT_CHANNEL_SUCCESS_MIN <= 0:
+        return False
+    now = time.time() if now is None else now
+    per_channel: dict[str, dict] = {}
+    for ch, o, n in database.channel_outcome_counts(int(now) - 3600):
+        if ch != "*" and o not in VIDEO_LEVEL_CLASSES and o != "busy":
+            per_channel.setdefault(ch, {})[o] = n
+    interval = ALERT_INTERVAL_MIN * 60
+    lines = []
+    due = []
+    with _alert_lock:
+        for ch in sorted(per_channel):
+            outcomes = per_channel[ch]
+            total = sum(outcomes.values())
+            ok = outcomes.get("ok", 0)
+            if total < ALERT_CHANNEL_MIN_ATTEMPTS or ok * 100.0 / total >= ALERT_CHANNEL_SUCCESS_MIN:
+                continue
+            if now - _alert_state["soft"].get(ch, 0.0) < interval:
+                continue
+            due.append((ch, _alert_state["soft"].get(ch)))
+            _alert_state["soft"][ch] = now
+            lines.append(f"• {ch}: {ok} of {total} succeeded ({_pct(ok, total)}%); {_reasons_text(outcomes)}")
+    if not lines:
+        return False
+    sent = _notify_admin("⚠️ Download channel success rate is low (last hour):\n" + "\n".join(lines) + "\nDetails: /stats in this chat.")
+    if not sent:
+        with _alert_lock:  # not sent: the channels stay due
+            for ch, previous in due:
+                if previous is None:
+                    _alert_state["soft"].pop(ch, None)
+                else:
+                    _alert_state["soft"][ch] = previous
+    return sent
+
+
+def _fmt_ms(ms) -> str:
+    if ms is None:
+        return "-"
+    s = ms / 1000.0
+    return f"{s:.0f}s" if s >= 10 else f"{s:.1f}s"
+
+
+def _channel_stats_text(now: int | None = None) -> str:
+    """Compact monospace block for /stats (admin, private chat): per channel attempts, success % (video-level
+    failures not counted), median duration of successful attempts and the top error classes, for 24 h and 7 days."""
+    rep = database.channel_stats_report(now)
+    parts = []
+    for label, win, idx in (("24 h", "24h", 2), ("7 days", "7d", 3)):
+        per: dict[str, dict] = {}
+        failed_all = 0
+        for row in rep["counts"]:
+            ch, o, n = row[0], row[1], row[idx]
+            if not n:
+                continue
+            if ch == "*":
+                failed_all += n if o == "all_failed" else 0
+                continue
+            per.setdefault(ch, {})[o] = n
+        lines = [f"📡 Channels, last {label}"]
+        if per:
+            width = max(7, max(len(c) for c in per))
+            body = [f"{'channel':<{width}} {'n':>4} {'ok':>4} {'med':>5}  top errors"]
+            for ch in sorted(per):
+                oc = per[ch]
+                n = sum(oc.values())
+                counted = n - sum(v for k, v in oc.items() if k in VIDEO_LEVEL_CLASSES or k == "busy")
+                pct = f"{_pct(oc.get('ok', 0), counted)}%" if counted > 0 else "-"
+                body.append(f"{ch:<{width}} {n:>4} {pct:>4} {_fmt_ms(rep['medians'].get((win, ch))):>5}  {_reasons_text(oc, 2)}")
+            lines.append("```\n" + "\n".join(body) + "\n```")
+        else:
+            lines.append("no attempts recorded")
+        lines.append(f"Requests failed on all channels: {failed_all}")
+        parts.append("\n".join(lines))
+    return "\n\n".join(parts)
 
 
 def _norm_reaction(emoji: str) -> str:
@@ -5330,6 +5663,12 @@ def _stats_reply(bot, accid, event, is_admin):
             f"📻 **Navidrome:** {nav_icon} {nav_msg}\n"
             f"🎞 **Jellyfin:** {jf_icon} {jf_msg}\n"
         )
+        # Channel statistics: the admin in a private chat only (never in a group, never for others)
+        if _is_private_chat(bot, accid, event.msg.chat_id):
+            try:
+                reply += "\n" + _channel_stats_text()
+            except Exception as e:
+                logger.error(f"Channel statistics failed: {e}")
     _send(bot, accid, event.msg.chat_id, reply)
 
 
@@ -6028,6 +6367,7 @@ def _clean_cache_once(now: float = None):
     # Prune old database records and flush transport statistics
     try:
         database.cleanup_old_records()
+        database.cleanup_channel_attempts()  # one DELETE, at most once a day
     except Exception as db_err:
         logger.error(f"Error in DB cleanup: {db_err}")
 

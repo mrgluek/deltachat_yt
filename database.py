@@ -103,6 +103,21 @@ def init_db():
             )
             cursor.execute("DELETE FROM config WHERE substr(key, 1, 8) = 'greeted_'")
 
+            # One row per download/info attempt on a channel (name as in DOWNLOAD_CONFIG_ORDER), plus one
+            # row with channel '*' and outcome 'all_failed' when every channel failed. No URLs, chats or users.
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS channel_attempts (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    ts INTEGER NOT NULL,
+                    channel TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    outcome TEXT NOT NULL,
+                    duration_ms INTEGER,
+                    video_id TEXT
+                )
+            ''')
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_channel_attempts_ts ON channel_attempts(ts)")
+
             conn.commit()
         finally:
             conn.close()
@@ -424,3 +439,86 @@ def set_cached_info(video_id: str, info_json: str, thumb_path: str):
             conn.close()
 
 init_db()
+
+
+# ── Channel statistics (one INSERT per attempt; reads are single aggregating queries on the ts index) ──
+
+CHANNEL_STATS_RETENTION_DAYS = 30
+_last_attempts_cleanup = 0.0
+
+
+def add_channel_attempt(channel: str, kind: str, outcome: str, duration_ms: int, video_id: str = "", ts: int | None = None):
+    """One row per attempt. Never raises into the download path."""
+    with _lock:
+        conn = _connect()
+        try:
+            conn.execute(
+                "INSERT INTO channel_attempts (ts, channel, kind, outcome, duration_ms, video_id) VALUES (?, ?, ?, ?, ?, ?)",
+                (int(time.time()) if ts is None else int(ts), channel, kind, outcome, int(duration_ms), video_id))
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def channel_outcome_counts(since: int, until: int | None = None) -> list[tuple[str, str, int]]:
+    """[(channel, outcome, count)] for rows with since <= ts (< until): one GROUP BY query."""
+    with _lock:
+        conn = _connect()
+        try:
+            if until is None:
+                cur = conn.execute("SELECT channel, outcome, COUNT(*) FROM channel_attempts WHERE ts >= ? "
+                                   "GROUP BY channel, outcome", (int(since),))
+            else:
+                cur = conn.execute("SELECT channel, outcome, COUNT(*) FROM channel_attempts WHERE ts >= ? AND ts < ? "
+                                   "GROUP BY channel, outcome", (int(since), int(until)))
+            return [(r[0], r[1], r[2]) for r in cur.fetchall()]
+        finally:
+            conn.close()
+
+
+def channel_stats_report(now: int | None = None) -> dict:
+    """Everything /stats needs for the last 24 h and 7 days with two queries on one connection:
+    counts per (channel, outcome) for both windows and the median duration of successful attempts.
+    Returns {"counts": [(channel, outcome, n24, n7)], "medians": {(window, channel): ms}}, window "24h" or "7d"."""
+    now = int(time.time()) if now is None else int(now)
+    d1, d7 = now - 86400, now - 7 * 86400
+    with _lock:
+        conn = _connect()
+        try:
+            counts = [(r[0], r[1], r[2] or 0, r[3]) for r in conn.execute(
+                "SELECT channel, outcome, SUM(ts >= ?), COUNT(*) FROM channel_attempts WHERE ts >= ? "
+                "GROUP BY channel, outcome", (d1, d7)).fetchall()]
+            medians = {}
+            rows = conn.execute(
+                "WITH ok AS (SELECT channel, duration_ms, ts >= ? AS recent FROM channel_attempts "
+                "            WHERE ts >= ? AND outcome = 'ok'), "
+                "w AS (SELECT '7d' AS win, channel, duration_ms FROM ok "
+                "      UNION ALL SELECT '24h', channel, duration_ms FROM ok WHERE recent), "
+                "r AS (SELECT win, channel, duration_ms, "
+                "             ROW_NUMBER() OVER (PARTITION BY win, channel ORDER BY duration_ms) AS rn, "
+                "             COUNT(*) OVER (PARTITION BY win, channel) AS n FROM w) "
+                "SELECT win, channel, AVG(duration_ms) FROM r WHERE rn IN ((n + 1) / 2, (n + 2) / 2) "
+                "GROUP BY win, channel", (d1, d7)).fetchall()
+            for win, channel, med in rows:
+                medians[(win, channel)] = med
+            return {"counts": counts, "medians": medians}
+        finally:
+            conn.close()
+
+
+def cleanup_channel_attempts(force: bool = False, now: float | None = None) -> int:
+    """Drop attempts older than 30 days with one DELETE, at most once a day (per process)."""
+    global _last_attempts_cleanup
+    now = time.time() if now is None else now
+    if not force and now - _last_attempts_cleanup < 86400:
+        return 0
+    with _lock:
+        conn = _connect()
+        try:
+            cur = conn.execute("DELETE FROM channel_attempts WHERE ts < ?",
+                               (int(now) - CHANNEL_STATS_RETENTION_DAYS * 86400,))
+            conn.commit()
+            _last_attempts_cleanup = now  # only after it worked: a locked database is retried next hour
+            return cur.rowcount
+        finally:
+            conn.close()

@@ -53,6 +53,9 @@ services:
       - YTS_TIMEOUT_SECONDS=${YTS_TIMEOUT_SECONDS:-3600}
       - DENO_PATH=${DENO_PATH:-}
       - POT_PROVIDER=${POT_PROVIDER:-}
+      - ALERT_ADMIN_ON_ALL_FAILED=${ALERT_ADMIN_ON_ALL_FAILED:-1}
+      - ALERT_INTERVAL_MIN=${ALERT_INTERVAL_MIN:-30}
+      - ALERT_CHANNEL_SUCCESS_MIN=${ALERT_CHANNEL_SUCCESS_MIN:-0}
     # The entrypoint starts as root with only the capabilities it needs to give the data directories to
     # BOT_UID (also when they belonged to another uid before) and drop to that user; setpriv then removes
     # every capability, so the bot itself runs with none and has no way to gain any.
