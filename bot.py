@@ -33,7 +33,7 @@ import transports_view
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("yt_bot")
 
-VERSION = "1.17.2"
+VERSION = "1.18.0"
 # Attachments over 64 KB are not downloaded automatically. Not 1 byte: the core then also defers
 # every plain text message (commands, links) to a one-by-one "download later", which delays replies.
 DOWNLOAD_LIMIT = 65536
@@ -1374,6 +1374,24 @@ _ENV_KEEP = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "SSL_CERT_F
              "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "TZ")
 
 
+# PO tokens (POT_PROVIDER=1): yt-dlp's bgutil plugin runs the BotGuard script (Deno, installed in the image) to get
+# the tokens YouTube asks for from addresses it distrusts. The script runs as a child of yt-dlp, so it has the same
+# filtered environment and gets the same local filtering proxy as its upstream (-p): its requests never go around it.
+BGUTIL_SERVER_HOME = "/opt/bgutil/server"
+
+
+def _pot_enabled() -> bool:
+    return (os.getenv("POT_PROVIDER") or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _pot_args() -> list[str]:
+    """yt-dlp arguments that switch the PO token provider on (empty when POT_PROVIDER is off, so the plugin
+    finds no script and does nothing). The same for every channel: direct, PROXY, RU_PROXY, backup."""
+    if not _pot_enabled():
+        return []
+    return ["--extractor-args", f"youtubepot-bgutilscript:server_home={BGUTIL_SERVER_HOME}"]
+
+
 def _tool_env(proxy_url: str | None = None) -> dict:
     """Environment for yt-dlp and ffmpeg: no bot secrets (tokens, passwords), and every proxy variable
     pointing at the local filtering proxy so that child tools cannot go around it."""
@@ -1585,7 +1603,7 @@ async def _run_ytdlp(cmd: list[str], url: str, *, active_proxy: str | None, use_
             _proc_stats["ytdlp_peak"] = max(_proc_stats["ytdlp_peak"], _proc_stats["ytdlp_active"])
         try:
             with _CookieCopy(use_cookies) as ck:
-                full = list(cmd) + ["--proxy", proxy_url]
+                full = list(cmd) + _pot_args() + ["--proxy", proxy_url]
                 if os.path.exists(os.path.join(FFMPEG_GUARD_DIR, "ffprobe")):
                     full += ["--ffmpeg-location", FFMPEG_GUARD_DIR]
                 if ck.path:
