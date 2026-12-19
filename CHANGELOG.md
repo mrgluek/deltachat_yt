@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.18.1] - 2026-12-19
+
+### Changed
+- **A download through a proxy channel gives up on a dead route in about a minute, not 2.5.** The bot set no network options for yt-dlp, so a stalled `googlevideo.com` read through `RU_PROXY` ran on yt-dlp's defaults: a 20 s socket timeout and 10 retries ("read timeout" ten times, about 2.5 minutes), and only then the next channel in `DOWNLOAD_CONFIG_ORDER` / the default order was tried; a connection that keeps trickling bytes never times out and ran until the 5-minute limit. For video and audio downloads that go through `PROXY`, `RU_PROXY`, `YANDEX_PROXY` or `BACKUP_PROXY` (not the direct channel, not link info, not `/yts`) yt-dlp now gets `--socket-timeout 15 --retries 3 --fragment-retries 3 --retry-sleep http:1`, and for YouTube links `--http-chunk-size 4M` (this yt-dlp sets no chunk size for YouTube, so the whole stream was one long request; now a stuck chunk is re-requested alone). Worst case for a dead route is about 63 s.
+- **Stall watchdog.** The download directory is watched already (size cap). On these runs it is now also watched for progress: when the data has started and the directory does not grow for 60 s, the yt-dlp process group (with its ffmpeg) is killed and the attempt ends with "⏱ Download stalled (no data for 60 s)", so the next channel starts at once. The time before the first byte (extraction, JavaScript challenges) is not counted. Concurrent fragments are not changed (yt-dlp's default of 1; the YouTube formats seen in testing are plain HTTP, not fragmented).
+- If the cause is the proxy (its own link to `googlevideo.com` is slow or cut), the bot cannot repair it; this change only makes it fail over sooner. The direct channel keeps yt-dlp's defaults, so a bot with no proxy configured behaves as before.
+- Tests: `tests/test_proxy_download_settings.py` (which runs get the options and which do not, valid yt-dlp values, the watchdog against real child processes: stall after data, growing file, quiet start, old files, and the video/audio result that lets the next channel run).
+
 ## [1.18.0] - 2026-12-19
 
 ### Added
