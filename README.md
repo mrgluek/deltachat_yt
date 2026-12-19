@@ -48,7 +48,7 @@ A simple Delta Chat bot that downloads YouTube videos and audio via `yt-dlp`. De
 - `/yts <url>` - Save the video to the Jellyfin library (Admin only).
 - `/yts_<video_id>` - Save the video to Jellyfin by ID (Admin only). In a link's listing the admin sees a second line with `Save to Jellyfin /yts_<id>` and `Save to Navidrome /ytms_<id>`, only in a private 1:1 chat.
 - `/cookies` - Merge an attached Netscape `cookies.txt` into the bot's cookies (Admin only, private chat; put `/cookies` in the file's caption).
-- `/stats` - View bot usage statistics, disk space, and service status diagnostics for YouTube, Yandex Music, and Navidrome (Admin only).
+- `/stats` - View bot usage statistics. For the admin it also shows disk space and service status diagnostics for YouTube, Yandex Music, Navidrome and Jellyfin, and, only in a private chat with the bot, a block with the download channels (see "Channel statistics and alerts").
 - `/help` - Show help message.
 - `/initadmin` - Claim bot ownership (first time setup).
 - `/donate` - Support the project.
@@ -205,6 +205,14 @@ A name without `+cookies` sends no cookies. Names that are not in the list are i
 
 Set `POT_PROVIDER=1` in `.env` and rebuild once (`docker compose up -d --build`). yt-dlp then gets Proof-of-Origin tokens from the bgutil provider built into the image (a Deno script that goes through the bot's filtering proxy; no extra container or port). It applies to every channel (direct, `PROXY`, `RU_PROXY`, backup) and works together with cookies, not instead of them. Empty or `0` turns it off (default). Check it with `docker compose exec -u bot yt_bot yt-dlp -v --extractor-args youtubepot-bgutilscript:server_home=/opt/bgutil/server --extractor-args youtube:player_client=web --simulate https://www.youtube.com/watch?v=jNQXAC9IVRw` (look for "Retrieved a gvs PO Token").
 
+## Channel statistics and alerts
+
+Every yt-dlp run (link info, video, audio, section) writes one row to the bot's SQLite database: time, channel (the names of `DOWNLOAD_CONFIG_ORDER`: `default+cookies`, `direct`, `ru+cookies`, `backup`, ...), kind, outcome, duration and the YouTube video id. No URL, chat, user, proxy address or cookie is stored. Rows are kept 30 days (one `DELETE` a day). Outcomes: `ok`, `signin` (YouTube's bot check), `stall`, `timeout`, `forbidden` (403), `other`, and failures of the video itself (`private`, `unavailable`, `unsupported`, `live`, `members`, `copyright`, `size`), which are not counted in a channel's success rate.
+
+- **`/stats`**, from the admin in a private chat with the bot, ends with a monospace block per window (24 hours, 7 days): per channel the attempts, success %, median duration of successful attempts and the two most frequent failure classes, then how many requests failed on all channels. Other users, and the admin in a group, get `/stats` without it.
+- **All routes failed:** when a request fails on every channel, the admin gets a message in their private chat (`ALERT_ADMIN_ON_ALL_FAILED`, default on). At most one per `ALERT_INTERVAL_MIN` (default 30 minutes); the next one says how many requests failed since the previous message and lists the reasons per channel. Failures caused by the video itself (private, unavailable, size limit) do not count.
+- **Low success rate:** a channel with at least 5 attempts in the last hour and a success rate below `ALERT_CHANNEL_SUCCESS_MIN` (default 50%) is reported the same way, at most once per interval per channel. It is checked at most every 5 minutes, only after a failed attempt.
+
 ## Navidrome / Subsonic Integration (`/ytms`)
 
 The bot can save downloaded audio tracks (with all embedded tags and cover art) directly into your Navidrome music library and automatically trigger an instant library scan via the Subsonic REST API.
@@ -319,6 +327,9 @@ If the scan call fails, the file is still saved and the reply says so; real-time
 | `YTS_MAX_HEIGHT` / `YTS_MAX_BYTES` / `YTS_MAX_SECONDS` | Limits of `/yts`: video height, file size in bytes, duration in seconds. | `720` / `2147483648` / `3600` |
 | `YTS_MIN_FREE_GB` | `/yts` refuses to start with less free space than this on the Jellyfin folder. | `10` |
 | `YTS_TIMEOUT_SECONDS` | Time limit of one `/yts` download. | `3600` |
+| `ALERT_ADMIN_ON_ALL_FAILED` | `1`: message the admin when a download fails on all channels (see "Channel statistics and alerts"). `0`: off. | `1` |
+| `ALERT_INTERVAL_MIN` | At most one alert of each kind per this many minutes; the next one counts the failures in between. | `30` |
+| `ALERT_CHANNEL_SUCCESS_MIN` | Soft alert when a channel's success rate in the last hour is below this percent (with at least 5 attempts). `0`: off. | `50` |
 | `DENO_PATH` | Path of the `deno` binary for `yt-dlp` challenges. | `/usr/local/bin/deno` |
 
 `.env.example` lists every setting; `docker-compose.yml` passes exactly the variables in its `environment:` list, so a new setting must be added there too (a test checks this).

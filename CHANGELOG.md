@@ -2,6 +2,15 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.19.0] - 2026-12-19
+
+### Added
+- **Statistics per download channel.** Each yt-dlp run (link info, video, audio, section) writes one row to the new `channel_attempts` table (one `INSERT`, index on the time): time, channel as named in `DOWNLOAD_CONFIG_ORDER` (`ru`, `direct`, `backup`, `direct+cookies`, ...), kind, outcome, duration, and the YouTube video id (empty for other sites; no URL, chat, user, proxy or cookie). Outcome classes come from the existing error classification: `ok`, `signin`, `stall`, `timeout`, `forbidden`, `other`, and video-level failures (`private`, `unavailable`, `unsupported`, `live`, `members`, `copyright`, `size`) that are not counted against a channel. A request that failed on every channel adds one more row (`*`, `all_failed`). Rows older than 30 days are removed with one `DELETE` a day.
+- **`/stats` for the admin in a private chat** ends with a compact monospace block per window (24 h and 7 days): per channel attempts, success %, median duration of successful attempts, top two failure classes, and the number of requests that failed on all channels. Other users and group chats get `/stats` as before.
+- **Admin alerts** (private chat, like the disk warning): when a request fails on all channels (`ALERT_ADMIN_ON_ALL_FAILED`, default `1`), at most one message per `ALERT_INTERVAL_MIN` (default 30 minutes) with the failure count since the previous one and the reasons per channel; and a soft alert when a channel's success rate in the last hour is below `ALERT_CHANNEL_SUCCESS_MIN` (default 50, `0` = off) with at least 5 attempts, once per interval per channel. Failures of the video itself (private, unavailable, size limit) trigger neither. New settings are in `.env.example`, `docker-compose.yml` and the README.
+- Load: one `INSERT` per attempt (and one per fully failed request); reads only for the `/stats` block (2 queries) and the alerts: the all-failed check runs at most once per interval and the success-rate check at most every 5 minutes, after a failed attempt, each as one grouped query over the time index. No query per row or per message.
+- Tests: `tests/test_channel_stats.py` (classes, rows written by real `_run_ytdlp` runs against fake yt-dlp processes, secrets absent, the alert limits and texts, `/stats` for the admin in a private chat, a group and a non-admin with real deltachat2 types, 10,000 rows with bounded query counts and retention).
+
 ## [1.18.1] - 2026-12-19
 
 ### Changed
