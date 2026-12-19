@@ -19,6 +19,36 @@ VID = "dQw4w9WgXcQ"
 SECRET_PROXY = "http://proxyuser:proxysecret@proxy.example:3128"
 
 
+SIGNIN = b"ERROR: [youtube] x: Sign in to confirm you're not a bot"
+PRIVATE = b"ERROR: [youtube] x: Private video. Sign in if you've been granted access to this video"
+UNAVAILABLE = b"ERROR: [youtube] x: Video unavailable"
+SIZE_FILTERED = b"does not pass filter (duration<=?1800), skipping"
+RATELIMIT = b"ERROR: [youtube] x: Video unavailable. This content isn't available, try again later."
+GEO = b"ERROR: [youtube] x: Video unavailable. The uploader has not made this video available in your country"
+OK = (0, b'{"id": "dQw4w9WgXcQ", "duration": 60}', b"")
+
+
+def fake_ytdlp(answers, cfgs=None):
+    """yt-dlp replaced at the _run_tool boundary: the n-th run answers answers[n] (stderr bytes of a failed
+    run, a (rc, out, err) tuple, or an exception); the last answer repeats. Config names come from cfgs."""
+    from contextlib import ExitStack
+    calls = {"n": 0}
+
+    async def fake_run_tool(cmd, timeout, env=None, **kw):
+        a = answers[min(calls["n"], len(answers) - 1)]
+        calls["n"] += 1
+        if isinstance(a, BaseException):
+            raise a
+        return a if isinstance(a, tuple) else (1, b"", a)
+    cfgs = cfgs or [{"use_cookies": False, "proxy": "", "name": f"c{i}", "desc": "x"} for i in range(max(2, len(answers)))]
+    stack = ExitStack()
+    for p in (patch.object(bot, "_run_tool", fake_run_tool), patch.object(bot, "_get_fallback_configs", return_value=cfgs),
+              patch.object(bot.netsafe, "local_proxy_url", return_value="http://127.0.0.1:4999")):
+        stack.enter_context(p)
+    stack.calls = calls
+    return stack
+
+
 class DbCase(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="chanstats_")
@@ -74,6 +104,9 @@ class ErrorClasses(unittest.TestCase):
             "⏱ Video is longer than 30 minutes": "size",
             "ERROR: HTTP Error 403: Forbidden": "forbidden",
             "ERROR: [youtube] ab403cdefgh: something odd": "other",
+            "ERROR: [youtube] x: Video unavailable. This content isn't available, try again later.": "ratelimit",
+            "ERROR: [youtube] x: Video unavailable. The uploader has not made this video available in your country": "geo",
+            "This video is not available in the bot's country/region.": "geo",
             "The bot is busy right now, please try again in a minute.": "busy",
             "something odd": "other",
             "": "other",
@@ -203,52 +236,73 @@ class AllFailed(DbCase):
         self.addCleanup(p.stop)
 
     def test_every_channel_failing_is_recorded_and_alerts(self):
-        cfgs = [{"use_cookies": True, "proxy": None, "name": "ru+cookies", "desc": "x"},
-                {"use_cookies": False, "proxy": "", "name": "direct", "desc": "y"}]
-
-        async def fake_fetch(video_id, use_cookies=True, custom_proxy=None, player_client=None, slot_wait=None):
-            return None, "YouTube asks to sign in (bot or age check). Try again later."
-        with patch.object(bot, "_get_fallback_configs", return_value=cfgs), \
-                patch.object(bot, "_fetch_video_info", fake_fetch):
+        with fake_ytdlp([SIGNIN, SIGNIN]):
             asyncio.run(bot._fetch_video_info_with_fallback(VID))
-        self.assertEqual([(r[1], r[2], r[3], r[5]) for r in self.rows()], [("*", "info", "all_failed", VID)])
+        self.assertEqual([(r[1], r[2], r[3], r[5]) for r in self.rows("WHERE channel = '*'")], [("*", "info", "all_failed", VID)])
         self.assertEqual(len(self.sent), 1)
         self.assertIn("All download routes failed: 1 request", self.sent[0])
 
     def test_success_on_a_later_channel_is_not_all_failed(self):
-        cfgs = [{"use_cookies": True, "proxy": None, "name": "a", "desc": "x"},
-                {"use_cookies": False, "proxy": "", "name": "b", "desc": "y"}]
-        answers = iter([(None, "boom"), ({"id": VID}, None)])
-
-        async def fake_fetch(*a, **k):
-            return next(answers)
-        with patch.object(bot, "_get_fallback_configs", return_value=cfgs), patch.object(bot, "_fetch_video_info", fake_fetch):
+        with fake_ytdlp([SIGNIN, OK]):
             info, err, idx = asyncio.run(bot._fetch_video_info_with_fallback(VID))
-        self.assertEqual((info, idx), ({"id": VID}, 1))
+        self.assertEqual(idx, 1)
+        self.assertEqual(self.rows("WHERE channel = '*'"), [])
+        self.assertEqual(self.sent, [])
+
+    def test_verdict_comes_from_the_set_of_outcomes_not_the_last_channel(self):
+        cases = {
+            "private first, sign-in after (the audit's case)": ([PRIVATE, SIGNIN, SIGNIN], False),
+            "sign-in first, private last": ([SIGNIN, SIGNIN, PRIVATE], False),
+            "dead video on every channel": ([UNAVAILABLE, UNAVAILABLE, UNAVAILABLE], False),
+            "size limit then sign-in": ([SIZE_FILTERED, SIGNIN, SIGNIN], False),
+            "address limit everywhere": ([RATELIMIT, RATELIMIT, SIGNIN], True),
+            "geo block on one, sign-in on the others": ([GEO, SIGNIN, SIGNIN], True),
+            "stderr with a retry line and a final 403": ([b"[download] Got error: The read operation timed out. Retrying (1/3)\nERROR: HTTP Error 403: Forbidden"] * 3, True),
+        }
+        for name, (answers, want) in cases.items():
+            with self.subTest(name):
+                database.cleanup_channel_attempts(force=True, now=time.time() + 40 * 86400)
+                self.sent.clear()
+                bot._alert_state["all"] = 0.0
+                cfgs = [{"use_cookies": False, "proxy": "", "name": f"c{i}", "desc": "x"} for i in range(len(answers))]
+                with fake_ytdlp(answers, cfgs):
+                    asyncio.run(bot._fetch_video_info_with_fallback(VID))
+                self.assertEqual(len(self.rows("WHERE channel = '*'")), 1 if want else 0)
+                self.assertEqual(len(self.sent), 1 if want else 0)
+
+    def test_requests_without_an_attempt_do_not_count(self):
+        bot._begin_request()
+        bot._note_all_failed("info", VID)   # Yandex without a token, busy bot: yt-dlp never ran
         self.assertEqual(self.rows(), [])
         self.assertEqual(self.sent, [])
 
-    def test_video_level_and_busy_failures_do_not_count(self):
-        for err in ("This video is not available.", "Private video.", "📦 Video exceeds 50 MB size limit",
-                    "The bot is busy right now, please try again in a minute."):
-            bot._note_all_failed("video", VID, err)
-        self.assertEqual(self.rows(), [])
+    def test_other_sites_do_not_alert(self):
+        bot._begin_request()
+        bot._note_attempt("info", "", "direct", "signin", time.monotonic())
+        bot._note_all_failed("info", "https://www.instagram.com/reel/abc/")
+        self.assertEqual(self.rows("WHERE channel = '*'"), [])
         self.assertEqual(self.sent, [])
 
-    def test_budget_stop_is_not_all_failed(self):
-        cfgs = [{"use_cookies": True, "proxy": None, "name": "a", "desc": "x"},
-                {"use_cookies": False, "proxy": "", "name": "b", "desc": "y"}]
-
-        async def fake_fetch(*a, **k):
-            return None, "boom"
-        with patch.object(bot, "_get_fallback_configs", return_value=cfgs), patch.object(bot, "_fetch_video_info", fake_fetch):
-            asyncio.run(bot._fetch_video_info_with_fallback(VID, budget=-1))
-        self.assertEqual(self.rows(), [])
+    def test_cached_file_never_alerts(self):
+        path = os.path.join(self.dir, "cached.mp4")
+        with open(path, "wb") as f:
+            f.write(b"x" * 100)
+        msg = types.Message({"id": 5, "chatId": 10, "fromId": 100, "text": "/yt_" + VID, "isBot": False, "viewtype": "Text"})
+        with fake_ytdlp([SIGNIN, SIGNIN]), patch("bot._send"), patch("bot._react"), \
+                patch("bot._is_dc_admin", return_value=False), patch("bot._is_private_chat", return_value=True):
+            try:
+                asyncio.run(bot._send_from_cache(MagicMock(), 1, msg, VID, "video", path, None))
+            except Exception as e:  # what happens after the info step is not under test here
+                self.assertNotIn("all_failed", str(e))
+        self.assertEqual(self.rows("WHERE channel = '*'"), [])
+        self.assertEqual(self.sent, [])
 
     def test_switch_off(self):
         with patch.object(bot, "ALERT_ADMIN_ON_ALL_FAILED", False):
-            bot._note_all_failed("video", VID, "boom")
-        self.assertEqual(len(self.rows()), 1)  # still counted for /stats
+            bot._begin_request()
+            bot._note_attempt("video", VID, "direct", "signin", time.monotonic())
+            bot._note_all_failed("video", VID)
+        self.assertEqual(len(self.rows("WHERE channel = '*'")), 1)  # still counted for /stats
         self.assertEqual(self.sent, [])
 
     def test_rate_limit_and_counter(self):
@@ -296,6 +350,9 @@ class SoftAlert(DbCase):
         p.start()
         self.addCleanup(p.stop)
         self.now = int(time.time())
+        p2 = patch.object(bot, "ALERT_CHANNEL_SUCCESS_MIN", 50.0)  # off by default
+        p2.start()
+        self.addCleanup(p2.stop)
 
     def add(self, channel, outcome, n):
         for i in range(n):
@@ -448,7 +505,7 @@ class Load(DbCase):
 
     def test_alert_checks_run_one_query_each(self):
         now = self.fill()
-        with patch.object(bot, "_notify_admin", return_value=True):
+        with patch.object(bot, "_notify_admin", return_value=True), patch.object(bot, "ALERT_CHANNEL_SUCCESS_MIN", 50.0):
             with self.count_statements():
                 bot._alert_all_failed(now=now)
             self.assertEqual(len(self.statements), 1, self.statements)
@@ -492,6 +549,144 @@ class CleanupRetry(DbCase):
                 database.cleanup_channel_attempts(now=1_800_000_000)
         self.assertEqual(database.cleanup_channel_attempts(now=1_800_000_100), 0)
         self.assertEqual(database._last_attempts_cleanup, 1_800_000_100)
+
+
+class NotifyAdmin(DbCase):
+    """The real _notify_admin path (admin contact -> chat -> send) and the alert slot that is spent only on success."""
+
+    def setUp(self):
+        super().setUp()
+        self.b = MagicMock()
+        self.b.rpc.create_chat_by_contact_id.return_value = 9
+        for p in (patch.object(bot, "dc_bot_instance", self.b), patch.object(bot, "dc_accid", 1),
+                  patch.object(bot, "admin_key_contact_id", return_value=7),
+                  patch.object(bot, "ALERT_CHANNEL_SUCCESS_MIN", 50.0)):
+            p.start()
+            self.addCleanup(p.stop)
+        database.add_channel_attempt("*", "video", "all_failed", 0, VID)
+
+    def test_message_goes_to_the_admin_chat(self):
+        self.assertTrue(bot._alert_all_failed())
+        self.b.rpc.create_chat_by_contact_id.assert_called_once_with(1, 7)
+        self.assertEqual(self.b.rpc.send_msg.call_args[0][1], 9)
+
+    def test_failed_send_keeps_the_slot_and_retries_after_a_minute(self):
+        self.b.rpc.send_msg.side_effect = RuntimeError("core busy")
+        t0 = time.time()
+        self.assertFalse(bot._alert_all_failed(now=t0))
+        self.assertFalse(bot._alert_all_failed(now=t0 + 30))        # backoff: not yet
+        self.assertEqual(self.b.rpc.send_msg.call_count, 1)
+        self.b.rpc.send_msg.side_effect = None
+        self.assertTrue(bot._alert_all_failed(now=t0 + 61))         # the slot was not spent
+        self.assertEqual(self.b.rpc.send_msg.call_count, 2)
+        self.assertFalse(bot._alert_all_failed(now=t0 + 120))       # now it is
+
+    def test_no_admin_contact_or_no_bot_is_a_failure_not_a_success(self):
+        with patch.object(bot, "admin_key_contact_id", return_value=None):
+            self.assertFalse(bot._alert_all_failed())
+        with patch.object(bot, "dc_bot_instance", None):
+            self.assertFalse(bot._notify_admin("x"))
+        self.assertTrue(bot._alert_all_failed(now=time.time() + 70))
+
+    def test_failed_soft_alert_stays_due(self):
+        now = int(time.time())
+        for i in range(6):
+            database.add_channel_attempt("direct", "video", "signin", 1, VID, ts=now - 100 - i)
+        self.b.rpc.send_msg.side_effect = RuntimeError("core busy")
+        self.assertFalse(bot._alert_low_success(now=now))
+        self.b.rpc.send_msg.side_effect = None
+        self.assertTrue(bot._alert_low_success(now=now + 5))
+        self.assertFalse(bot._alert_low_success(now=now + 10))
+
+
+class SoftAlertDefault(unittest.TestCase):
+    def test_off_by_default(self):
+        import importlib
+        with patch.dict(os.environ, {"ALERT_CHANNEL_SUCCESS_MIN": ""}):
+            self.assertEqual(float(os.getenv("ALERT_CHANNEL_SUCCESS_MIN") or 0), 0.0)
+        with open(os.path.join(os.path.dirname(bot.__file__), "docker-compose.yml")) as f:
+            self.assertIn("ALERT_CHANNEL_SUCCESS_MIN=${ALERT_CHANNEL_SUCCESS_MIN:-0}", f.read())
+        with patch.object(bot, "ALERT_CHANNEL_SUCCESS_MIN", 0.0), patch.object(database, "channel_outcome_counts") as q:
+            self.assertFalse(bot._alert_low_success())
+            q.assert_not_called()
+
+
+class Loops(DbCase):
+    """The download loops of _do_download, _do_ytms and _do_yts: real _download_video/_download_audio/_run_ytdlp with
+    a fake yt-dlp process, so the attempt set of the request decides whether the admin is alerted."""
+
+    def setUp(self):
+        super().setUp()
+        self.sent_admin = []
+        self.chat = []
+        self._real_fetch = bot._fetch_video_info_with_fallback
+        self.addCleanup(setattr, bot, "_fetch_video_info_with_fallback", self._real_fetch)
+        info = {"duration": 60, "extractor": "youtube", "title": "T", "id": VID}
+
+        async def fake_info(video_id, *a, **k):
+            return dict(info), None, 0
+        patches = [patch.object(bot, "_notify_admin", lambda text: self.sent_admin.append(text) or True),
+                   patch.object(bot, "_fetch_video_info_with_fallback", fake_info),
+                   patch.object(bot, "_check_disk_space", return_value=True),
+                   patch.object(bot, "_find_cached_file", return_value=None),
+                   patch.object(bot, "_react"),
+                   patch.object(bot, "_send", lambda b, a, c, text, *x, **k: self.chat.append(text)),
+                   patch.object(bot, "_get_navidrome_config", return_value=("http://n.example", "u", "p", None, None, "/music")),
+                   patch.object(bot, "_get_jellyfin_config", return_value=(None, None, self.dir)),
+                   patch.object(bot, "_yts_free_space_error", return_value=None),
+                   patch.object(bot, "_processing", set())]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+        self.msg = types.Message({"id": 5, "chatId": 10, "fromId": 100, "text": "/yt", "isBot": False, "viewtype": "Text"})
+
+    def all_failed_rows(self):
+        return self.rows("WHERE channel = '*'")
+
+    def run_fn(self, fn, answers, *args):
+        with fake_ytdlp(answers):
+            asyncio.run(fn(MagicMock(), 1, self.msg, VID, *args))
+
+    def check(self, fn, args, label):
+        # every channel blocks the address: alert, and the rows say which channels
+        self.run_fn(fn, [SIGNIN], *args)
+        self.assertEqual(len(self.all_failed_rows()), 1, label)
+        self.assertEqual(len(self.sent_admin), 1, label)
+        self.assertGreaterEqual(len(self.rows("WHERE channel = 'c0'")), 1)
+        self.assertGreaterEqual(len(self.rows("WHERE channel = 'c1'")), 1)
+        self.assertTrue(self.chat and self.chat[-1].startswith("❌"), self.chat)
+        # a private video on the first channel, sign-in answers afterwards: no alert, no row
+        database.cleanup_channel_attempts(force=True, now=time.time() + 40 * 86400)
+        bot._alert_state["all"] = 0.0
+        self.sent_admin.clear()
+        self.run_fn(fn, [PRIVATE, SIGNIN], *args)
+        self.assertEqual(len(self.all_failed_rows()), 0, label)
+        self.assertEqual(self.sent_admin, [], label)
+
+    def test_do_download_video(self):
+        self.check(bot._do_download, ("video",), "video")
+
+    def test_do_download_audio(self):
+        self.check(bot._do_download, ("audio",), "audio")
+
+    def test_do_download_section(self):
+        with patch.object(bot, "_parse_time_param", return_value=(10, 40)):
+            self.check(bot._do_download, ("video",), "section")
+        self.assertIn("section", {r[2] for r in self.rows()})
+
+    def test_do_ytms(self):
+        self.check(bot._do_ytms, (), "ytms")
+
+    def test_do_yts(self):
+        self.check(bot._do_yts, (), "yts")
+
+    def test_address_limit_counts_as_a_channel_failure_for_the_info_step(self):
+        bot._fetch_video_info_with_fallback = self._real_fetch
+        with fake_ytdlp([RATELIMIT]):
+            asyncio.run(bot._fetch_video_info_with_fallback(VID))
+        self.assertEqual(len(self.all_failed_rows()), 1)
+        self.assertEqual(len(self.sent_admin), 1)
+        self.assertIn("ratelimit", {r[3] for r in self.rows()})
 
 
 class ConfigNames(unittest.TestCase):

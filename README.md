@@ -207,11 +207,11 @@ Set `POT_PROVIDER=1` in `.env` and rebuild once (`docker compose up -d --build`)
 
 ## Channel statistics and alerts
 
-Every yt-dlp run (link info, video, audio, section) writes one row to the bot's SQLite database: time, channel (the names of `DOWNLOAD_CONFIG_ORDER`: `default+cookies`, `direct`, `ru+cookies`, `backup`, ...), kind, outcome, duration and the YouTube video id. No URL, chat, user, proxy address or cookie is stored. Rows are kept 30 days (one `DELETE` a day). Outcomes: `ok`, `signin` (YouTube's bot check), `stall`, `timeout`, `forbidden` (403), `other`, and failures of the video itself (`private`, `unavailable`, `unsupported`, `live`, `members`, `copyright`, `size`), which are not counted in a channel's success rate.
+Every yt-dlp run (link info, video, audio, section) writes one row to the bot's SQLite database: time, channel (the names of `DOWNLOAD_CONFIG_ORDER`: `default+cookies`, `direct`, `ru+cookies`, `backup`, ...), kind, outcome, duration and the YouTube video id. No URL, chat, user, proxy address or cookie is stored. Rows are kept 30 days (one `DELETE` a day). Outcomes: `ok`, `signin` (YouTube's bot check), `stall`, `timeout`, `forbidden` (403), `ratelimit`, `geo`, `other`, and failures of the video itself (`private`, `unavailable`, `unsupported`, `live`, `members`, `copyright`, `size`), which are not counted in a channel's success rate.
 
 - **`/stats`**, from the admin in a private chat with the bot, ends with a monospace block per window (24 hours, 7 days): per channel the attempts, success %, median duration of successful attempts and the two most frequent failure classes, then how many requests failed on all channels. Other users, and the admin in a group, get `/stats` without it.
-- **All routes failed:** when a request fails on every channel, the admin gets a message in their private chat (`ALERT_ADMIN_ON_ALL_FAILED`, default on). At most one per `ALERT_INTERVAL_MIN` (default 30 minutes); the next one says how many requests failed since the previous message and lists the reasons per channel. Failures caused by the video itself (private, unavailable, size limit) do not count.
-- **Low success rate:** a channel with at least 5 attempts in the last hour and a success rate below `ALERT_CHANNEL_SUCCESS_MIN` (default 50%) is reported the same way, at most once per interval per channel. It is checked at most every 5 minutes, only after a failed attempt.
+- **All routes failed:** when a request fails on every channel, the admin gets a message in their private chat (`ALERT_ADMIN_ON_ALL_FAILED`, default on). At most one per `ALERT_INTERVAL_MIN` (default 30 minutes); the next one says how many requests failed since the previous message and lists the reasons per channel. The verdict is made from all attempts of the request: if any channel says the video itself is the problem (private, unavailable, members only, live, unsupported, size limit), it is not a channel failure and nobody is alerted. Only YouTube requests count, and a file served from the cache never alerts. An address limit (`ratelimit`, "try again later") or a geo block (`geo`) is a channel failure, not a video failure.
+- **Low success rate (off by default):** with `ALERT_CHANNEL_SUCCESS_MIN` set (for example `50`), a channel with at least 5 attempts in the last hour and a success rate below it is reported the same way, at most once per interval per channel. It has no memory of "already reported, still bad", so it is off until it reports state changes. It is checked at most every 5 minutes, only after a failed attempt.
 
 ## Navidrome / Subsonic Integration (`/ytms`)
 
@@ -329,7 +329,7 @@ If the scan call fails, the file is still saved and the reply says so; real-time
 | `YTS_TIMEOUT_SECONDS` | Time limit of one `/yts` download. | `3600` |
 | `ALERT_ADMIN_ON_ALL_FAILED` | `1`: message the admin when a download fails on all channels (see "Channel statistics and alerts"). `0`: off. | `1` |
 | `ALERT_INTERVAL_MIN` | At most one alert of each kind per this many minutes; the next one counts the failures in between. | `30` |
-| `ALERT_CHANNEL_SUCCESS_MIN` | Soft alert when a channel's success rate in the last hour is below this percent (with at least 5 attempts). `0`: off. | `50` |
+| `ALERT_CHANNEL_SUCCESS_MIN` | Soft alert when a channel's success rate in the last hour is below this percent (with at least 5 attempts). `0`: off. Off by default: a channel that is weak all day would repeat it every interval. | `0` |
 | `DENO_PATH` | Path of the `deno` binary for `yt-dlp` challenges. | `/usr/local/bin/deno` |
 
 `.env.example` lists every setting; `docker-compose.yml` passes exactly the variables in its `environment:` list, so a new setting must be added there too (a test checks this).
