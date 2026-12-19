@@ -512,13 +512,13 @@ def cleanup_channel_attempts(force: bool = False, now: float | None = None) -> i
     now = time.time() if now is None else now
     if not force and now - _last_attempts_cleanup < 86400:
         return 0
-    _last_attempts_cleanup = now
     with _lock:
         conn = _connect()
         try:
             cur = conn.execute("DELETE FROM channel_attempts WHERE ts < ?",
                                (int(now) - CHANNEL_STATS_RETENTION_DAYS * 86400,))
             conn.commit()
+            _last_attempts_cleanup = now  # only after it worked: a locked database is retried next hour
             return cur.rowcount
         finally:
             conn.close()

@@ -73,6 +73,7 @@ class ErrorClasses(unittest.TestCase):
             "📦 Video exceeds 50 MB size limit": "size",
             "⏱ Video is longer than 30 minutes": "size",
             "ERROR: HTTP Error 403: Forbidden": "forbidden",
+            "ERROR: [youtube] ab403cdefgh: something odd": "other",
             "The bot is busy right now, please try again in a minute.": "busy",
             "something odd": "other",
             "": "other",
@@ -177,6 +178,20 @@ class Recording(DbCase):
         with patch.object(database, "add_channel_attempt", side_effect=sqlite3.OperationalError("locked")):
             res = self.run_ytdlp(result=(0, b"{}", b""))
         self.assertEqual(res, (0, b"{}", b""))
+
+
+class ChannelLabel(DbCase):
+    def test_label_is_cleared_after_the_fallback_loop(self):
+        cfgs = [{"use_cookies": True, "proxy": None, "name": "backup", "desc": "x"}]
+
+        async def fake_fetch(*a, **k):
+            return {"id": VID}, None
+
+        async def go():
+            await bot._fetch_video_info_with_fallback(VID)
+            return bot._stat_channel.get()
+        with patch.object(bot, "_get_fallback_configs", return_value=cfgs), patch.object(bot, "_fetch_video_info", fake_fetch):
+            self.assertIsNone(asyncio.run(go()))
 
 
 class AllFailed(DbCase):
@@ -468,6 +483,15 @@ class Load(DbCase):
         self.assertEqual(len(self.statements), 2, self.statements)
         self.assertTrue(all(s.startswith("DELETE") for s in self.statements))
         self.assertEqual(len(self.rows("WHERE channel = 'x'")), 0)
+
+
+class CleanupRetry(DbCase):
+    def test_a_failed_delete_is_retried_not_skipped_for_a_day(self):
+        with patch.object(database, "_connect", side_effect=sqlite3.OperationalError("locked")):
+            with self.assertRaises(sqlite3.OperationalError):
+                database.cleanup_channel_attempts(now=1_800_000_000)
+        self.assertEqual(database.cleanup_channel_attempts(now=1_800_000_100), 0)
+        self.assertEqual(database._last_attempts_cleanup, 1_800_000_100)
 
 
 class ConfigNames(unittest.TestCase):

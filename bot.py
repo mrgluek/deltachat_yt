@@ -1888,6 +1888,7 @@ async def _fetch_video_info_with_fallback(video_id: str, budget: float | None = 
     else:
         if not info and configs:
             _note_all_failed("info", video_id, error)  # every channel was tried and none answered
+    _stat_channel.set(None)
 
     return info, error, successful_idx
 
@@ -3663,6 +3664,7 @@ async def _do_ytms(bot, accid, msg, video_id: str):
                                 break
                         finally:
                             shutil.rmtree(tmpdir, ignore_errors=True)
+                            _stat_channel.set(None)
                     if not filepath:
                         if last_error and not last_error.startswith(BUSY_PREFIX):
                             _note_all_failed(_kind_of_request("audio", *_parse_time_param(video_id)), video_id, last_error)
@@ -4273,6 +4275,7 @@ async def _do_yts(bot, accid, msg, video_id: str):
                     break
                 finally:
                     shutil.rmtree(tmpdir, ignore_errors=True)
+                    _stat_channel.set(None)
         if not dest:
             if dl_failed:
                 _note_all_failed("video", video_id, last_error)
@@ -4565,6 +4568,7 @@ async def _do_download(bot, accid, msg, video_id: str, download_type: str, edit_
     
                 finally:
                     shutil.rmtree(tmpdir, ignore_errors=True)
+                    _stat_channel.set(None)
     
             _note_all_failed(_kind_of_request(download_type, *_parse_time_param(video_id)), video_id, last_error)
             _react(bot, accid, req_msg_id, "❌")
@@ -4809,7 +4813,7 @@ def _error_class(text) -> str:
             return cls
     if "exceeds" in low or "size limit" in low or "longer than" in low or "filesize" in low or "does not pass filter" in low:
         return "size"
-    if "403" in low or "forbidden" in low:
+    if "http error 403" in low or "forbidden" in low:
         return "forbidden"
     return "other"
 
