@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.18.0] - 2026-12-19
+
+### Added
+- **PO tokens for YouTube (`POT_PROVIDER=1`, off by default).** When YouTube answers a server address with "Sign in to confirm you're not a bot", yt-dlp can send a Proof-of-Origin token. The image now carries the `bgutil-ytdlp-pot-provider` plugin (2.0.2, pinned in `requirements.txt`) and its token script (same version, pinned to a commit in the `Dockerfile`, dependencies installed with `deno install --frozen`), run by the Deno that is already in the image. With `POT_PROVIDER=1` in `.env` the bot adds `--extractor-args youtubepot-bgutilscript:server_home=/opt/bgutil/server` to every yt-dlp run, for all channels (direct, `PROXY`, `RU_PROXY`, backup; link info, video, audio, sections, `/yts`). Without it the plugin finds no script and does nothing, so the default behaviour is unchanged.
+- **Script mode, not a second container.** The script runs as a child of yt-dlp, with the same stripped environment and the bot's local filtering proxy as its upstream, so its requests keep the public-addresses-only filter and no port is opened; a separate provider container could not reach the filtering proxy (it listens on the bot container's loopback) and would need its own network rules and a compose service that `docker-compose.override.yml` on a host would have to know about. The cost is one Deno start per token: about 5 s the first time after a container start, about 1.5 s with the script's own token cache (`~/.cache/bgutil-ytdlp-pot-provider`, 6 h), well inside the 30 s link-info and 300 s download limits.
+- Needs one rebuild (`docker compose up -d --build`); after that `POT_PROVIDER` is a switch that needs only a restart. `docker-compose.override.yml` is not involved; the variable is passed by `docker-compose.yml` like the others.
+- Tests: `tests/test_pot_provider.py` (switch values, the argument reaches `_run_ytdlp` for direct and proxy channels next to the filtering proxy and the guarded ffmpeg, retry with mobile clients keeps both extractor arguments, no secrets in the tool environment, plugin/script versions and Deno version stay in step).
+
 ## [1.17.2] - 2026-12-19
 
 ### Changed

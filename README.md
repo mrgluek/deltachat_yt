@@ -201,6 +201,10 @@ BACKUP_PROXY=http://user:password@backup_proxy_ip:port
 
 A name without `+cookies` sends no cookies. Names that are not in the list are ignored with a warning in the log; `+cookies` names are skipped when `data/cookies.txt` is missing; an empty or unset value keeps the default order. Example: `DOWNLOAD_CONFIG_ORDER=direct+cookies,ru+cookies` tries a direct connection with cookies, then the RU proxy with cookies, and never sends a cookie-less request. The YouTube line of `/status` checks the session through the first of these attempts that uses cookies.
 
+### 5. PO Tokens (when YouTube says "Sign in to confirm you're not a bot")
+
+Set `POT_PROVIDER=1` in `.env` and rebuild once (`docker compose up -d --build`). yt-dlp then gets Proof-of-Origin tokens from the bgutil provider built into the image (a Deno script that goes through the bot's filtering proxy; no extra container or port). It applies to every channel (direct, `PROXY`, `RU_PROXY`, backup) and works together with cookies, not instead of them. Empty or `0` turns it off (default). Check it with `docker compose exec -u bot yt_bot yt-dlp -v --extractor-args youtubepot-bgutilscript:server_home=/opt/bgutil/server --extractor-args youtube:player_client=web --simulate https://www.youtube.com/watch?v=jNQXAC9IVRw` (look for "Retrieved a gvs PO Token").
+
 ## Navidrome / Subsonic Integration (`/ytms`)
 
 The bot can save downloaded audio tracks (with all embedded tags and cover art) directly into your Navidrome music library and automatically trigger an instant library scan via the Subsonic REST API.

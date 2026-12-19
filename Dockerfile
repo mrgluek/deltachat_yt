@@ -24,6 +24,23 @@ RUN set -eux; \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
+# PO tokens for yt-dlp (off unless POT_PROVIDER=1 in .env): the bgutil-ytdlp-pot-provider plugin (pip, in
+# requirements.txt) calls this script, which runs YouTube's BotGuard under Deno. Script mode keeps it in this
+# image, with no second container and no port: the script goes through the bot's filtering proxy like yt-dlp.
+# The plugin and the script must be the same version. To update: change BGUTIL_VERSION and BGUTIL_COMMIT
+# (git rev-parse of the tag) here and the plugin pin in requirements.txt.
+ARG BGUTIL_VERSION=2.0.2
+ARG BGUTIL_COMMIT=26475e9d3665b972c4aeb83b4dbaafcf64b88438
+RUN set -eux; \
+    git clone --quiet --single-branch --branch "${BGUTIL_VERSION}" https://github.com/Brainicism/bgutil-ytdlp-pot-provider.git /tmp/bgutil; \
+    [ "$(git -C /tmp/bgutil rev-parse HEAD)" = "${BGUTIL_COMMIT}" ]; \
+    mkdir -p /opt/bgutil; \
+    cp -r /tmp/bgutil/server /opt/bgutil/server; \
+    rm -rf /tmp/bgutil; \
+    cd /opt/bgutil/server; \
+    deno install --allow-scripts=npm:canvas --frozen; \
+    chmod -R a+rX /opt/bgutil
+
 # The bot runs as an unprivileged user. docker-entrypoint.sh starts as root only to give /app/data and
 # the Delta Chat account directory to BOT_UID once, then drops privileges (BOT_UID=0 keeps root).
 RUN useradd --uid 10001 --user-group --home-dir /home/bot --create-home --shell /usr/sbin/nologin bot \
