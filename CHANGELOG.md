@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.19.2] - 2026-12-21
+
+### Added
+- **Three fixes for the RU proxy route, set per channel** (from the stream-drop study of 2026-12-21: on "cold" videos the first media request through `ru` hangs and yt-dlp gives up after four 15 s timeouts, a full repeat on the same channel passed 5 of 5; the HLS manifest handshake through `ru` hangs for about 10 s on every run; ffmpeg sections through `ru` failed 12 of 12). Each switch takes channel names as in `DOWNLOAD_CONFIG_ORDER` (`ru` and `ru+cookies` are separate channels); unset or empty keeps the defaults, **on for `ru` and `ru+cookies`, off for every other channel**; `none` turns the switch off everywhere:
+  - `DOWNLOAD_STREAM_RETRY` (default `ru:1,ru+cookies:1`; `name:count`, count 0-2): after a stream error (read timeout, "Got error", "Giving up", "more expected", connection reset, a stalled stream) the download is repeated on the same channel in a new yt-dlp run (new page data and media URL) before the next channel. Never after an error about the video itself (stopped since 1.19.1), a sign-in demand, 403, a size limit or the 5-minute limit; link info is never repeated. The repeat sits inside the one yt-dlp slot, so it adds no slot use.
+  - `DOWNLOAD_SKIP_HLS` (default `ru,ru+cookies`): `--extractor-args youtube:skip=hls` for YouTube links (together with the mobile player client of a retry as one `youtube:` argument).
+  - `DOWNLOAD_SECTION_LOCAL` (default `ru,ru+cookies`): a video section is the normal download cut locally with ffmpeg (the old fallback path; audio sections were always local), without running ffmpeg's `--download-sections` first; no attempt row for the skipped run.
+- **Statistics rule for the repeat.** The failed first run is stored with the new outcome `retried`, which is neutral like `busy`: left out of a channel's success rate, of the all-channels verdict and of the soft alert; the repeat stores the real outcome (`ok` or the failure class). So one stream error never makes two failure rows, and a flaky stream that the repeat fixes stays visible as `retried` in the channel's top errors. Worst case on a dead route: two runs of up to 5 minutes on that channel.
+- Not changed: chunk size 4M, socket timeout 15 s, the PO provider; `direct`, `backup` and `direct+cookies` run as before unless named in a switch.
+- Load: at most one more yt-dlp run per failed stream on a channel that has the retry on; no new timer, query or connection per row; `retried` is one more `INSERT` for that run.
+- Tests: `tests/test_channel_switches.py` (parsing and defaults, the retry exactly once and only on stream errors, never on video errors, sign-in, 403 or a size limit, the `retried` row and the verdict, `skip=hls` only on the named channels with and without the mobile client, local section on `ru` and the old ffmpeg section on other channels).
+
 ## [1.19.1] - 2026-12-21
 
 ### Fixed
