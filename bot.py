@@ -34,7 +34,7 @@ import transports_view
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("yt_bot")
 
-VERSION = "1.19.0"
+VERSION = "1.19.1"
 # Attachments over 64 KB are not downloaded automatically. Not 1 byte: the core then also defers
 # every plain text message (commands, links) to a one-by-one "download later", which delays replies.
 DOWNLOAD_LIMIT = 65536
@@ -1271,6 +1271,8 @@ def _clean_error(err: str) -> str:
     err_lower = err.lower()
     if "there is no video in this post" in err_lower or "no video in this post" in err_lower:
         return "Instagram error: There is no video in this post."
+    if "no video could be found in this tweet" in err_lower:  # x.com / twitter.com post without a video
+        return "There is no video in this post."
     if "the page needs to be reloaded" in err_lower:
         return "YouTube error: The page needs to be reloaded (cookies in data/cookies.txt may be expired, invalid, or flagged by YouTube bot protection)."
     if "unable to download video data: http error 403: forbidden" in err_lower or "http error 403: forbidden" in err_lower:
@@ -1696,6 +1698,9 @@ _PUBLIC_ERRORS = (
     (("copyright",), "This video is blocked for copyright reasons."),
 )
 GENERIC_ERROR = "Download failed. Details are in the bot's log."
+# YouTube limiting an address says "Video unavailable ... try again later"; it must not be shown (or classed) as a
+# verdict about the video, so it gets its own text instead of the "not available" one.
+RATELIMIT_ERROR = "YouTube is limiting requests from this address. Try again later."
 BUSY_PREFIX = "The bot is busy"
 
 
@@ -1709,6 +1714,8 @@ def _public_error(err) -> str:
     if cleaned != text:
         return cleaned
     low = text.lower()
+    if _error_class(text) == "ratelimit":
+        return RATELIMIT_ERROR
     for needles, message in _PUBLIC_ERRORS:
         if any(n in low for n in needles):
             return message
@@ -1883,8 +1890,8 @@ async def _fetch_video_info_with_fallback(video_id: str, budget: float | None = 
             break
         else:
             logger.info(f"Failed to fetch video info using {cfg['desc']}: {error}. Trying next config...")
-            if error and ("there is no video in this post" in error.lower() or "no video in this post" in error.lower()):
-                logger.info(f"Fast-failing video info fallback search for non-video post: {error}")
+            if error and _is_video_error(error):
+                logger.info(f"Fast-failing video info fallback search, the error is about the video: {error}")
                 break
             if error and error.startswith("The bot is busy"):
                 break
@@ -3649,7 +3656,7 @@ async def _do_ytms(bot, accid, msg, video_id: str):
                             )
                             if dl_err:
                                 last_error = dl_err
-                                if dl_err.startswith(BUSY_PREFIX):
+                                if dl_err.startswith(BUSY_PREFIX) or _is_video_error(dl_err):
                                     break
                                 continue
                             if dl_path and os.path.exists(dl_path):
@@ -4260,7 +4267,7 @@ async def _do_yts(bot, accid, msg, video_id: str):
                     if dl_err:
                         last_error = dl_err
                         dl_failed = True
-                        if dl_err.startswith(_YTS_TERMINAL_PREFIXES):
+                        if dl_err.startswith(_YTS_TERMINAL_PREFIXES) or _is_video_error(dl_err):
                             break
                         continue
                     dl_failed = False
@@ -4486,14 +4493,14 @@ async def _do_download(bot, accid, msg, video_id: str, download_type: str, edit_
                                     info = info_dl
                                 break
                             
-                            is_size_or_format_err = error and any(term in error.lower() for term in [f"{MAX_FILESIZE_MB} mb", "30 mb", "filtered", "not available", "format"])
+                            is_size_or_format_err = error and not _is_video_error(error) and any(term in error.lower() for term in [f"{MAX_FILESIZE_MB} mb", "30 mb", "filtered", "not available", "format"])
                             if is_size_or_format_err and is_youtube:
                                 logger.info(f"Retrying {video_id} with lower resolution than {h}p because of size/format limit ({error})...")
                                 continue
                             else:
                                 break
                         
-                        if error and any(term in error.lower() for term in [f"{MAX_FILESIZE_MB} mb", "30 mb", "filtered", "not available", "format"]):
+                        if error and not _is_video_error(error) and any(term in error.lower() for term in [f"{MAX_FILESIZE_MB} mb", "30 mb", "filtered", "not available", "format"]):
                             clean_base = _get_base_video_id(video_id)
                             if clean_base.startswith("http://") or clean_base.startswith("https://"):
                                 short_id = _get_cache_id(clean_base)
@@ -4531,7 +4538,7 @@ async def _do_download(bot, accid, msg, video_id: str, download_type: str, edit_
                             _react(bot, accid, req_msg_id, "❌")
                             _send(bot, accid, chat_id, f"❌ {error}")
                             return
-                        if "no video in this post" in error.lower() or "there is no video in this post" in error.lower():
+                        if _is_video_error(error):  # about the video itself: the other channels would say the same
                             _react(bot, accid, req_msg_id, "❌")
                             _send(bot, accid, chat_id, f"❌ {error}")
                             return
@@ -4816,8 +4823,11 @@ def _error_class(text) -> str:
         return "timeout"
     if low.startswith(BUSY_PREFIX.lower()):
         return "busy"
-    if "no video in this post" in low:
+    if "no video in this post" in low or "no video could be found" in low:
         return "unsupported"
+    # A sign-in demand is a channel answer even when the same text also says "unavailable"
+    if "sign in to confirm" in low or "confirm you're not a bot" in low or "confirm you’re not a bot" in low:
+        return "signin"
     # YouTube limiting an address or a region says something about the channel, not about the video; these
     # texts also contain "video unavailable", so they come before the known-error table
     if "sign in" not in low and ("try again later" in low or "rate-limited" in low or "rate limit" in low or "too many requests" in low):
@@ -4835,6 +4845,15 @@ def _error_class(text) -> str:
     if "http error 403" in low or "forbidden" in low:
         return "forbidden"
     return "other"
+
+
+def _is_video_error(text) -> bool:
+    """The error is about the video itself (no video in the post, private, removed, unavailable, members only,
+    copyright, not yet live, unsupported link): the other channels would say the same, so the fallback loop stops
+    at once. Sign-in demands, timeouts, stalls, 403, address limits ("try again later") and region blocks stay
+    channel errors and the loop goes on. Size limits have their own handling and are not part of this."""
+    cls = _error_class(text)
+    return cls in VIDEO_LEVEL_CLASSES and cls != "size"
 
 
 def _attempt_kind(cmd: list[str], long_transfer: bool) -> str:

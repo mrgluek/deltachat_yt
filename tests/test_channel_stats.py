@@ -611,7 +611,7 @@ class SoftAlertDefault(unittest.TestCase):
             q.assert_not_called()
 
 
-class Loops(DbCase):
+class LoopsSetup(DbCase):
     """The download loops of _do_download, _do_ytms and _do_yts: real _download_video/_download_audio/_run_ytdlp with
     a fake yt-dlp process, so the attempt set of the request decides whether the admin is alerted."""
 
@@ -647,6 +647,8 @@ class Loops(DbCase):
         with fake_ytdlp(answers):
             asyncio.run(fn(MagicMock(), 1, self.msg, VID, *args))
 
+
+class Loops(LoopsSetup):
     def check(self, fn, args, label):
         # every channel blocks the address: alert, and the rows say which channels
         self.run_fn(fn, [SIGNIN], *args)
@@ -687,6 +689,89 @@ class Loops(DbCase):
         self.assertEqual(len(self.all_failed_rows()), 1)
         self.assertEqual(len(self.sent_admin), 1)
         self.assertIn("ratelimit", {r[3] for r in self.rows()})
+
+TWEET_NOVIDEO = b"ERROR: [twitter] 1234567890: No video could be found in this tweet"
+YT_UNAVAILABLE = b"ERROR: [youtube] dQw4w9WgXcQ: Video unavailable. This video is not available"
+
+
+class VideoErrorStopsFallback(LoopsSetup):
+    """1.19.1: an error about the video itself ends the channel loop at the first channel, is stored as a
+    video-level outcome (not a channel failure) and never counts as "failed on all channels"."""
+
+    CASES = ((TWEET_NOVIDEO, "unsupported", "no video in this post"), (YT_UNAVAILABLE, "unavailable", "not available"))
+
+    def assert_stopped(self, answers, calls, outcome, text, label):
+        self.assertEqual(calls["n"], 1, label)                      # only the first channel was asked
+        rows = self.rows("WHERE channel != '*'")
+        self.assertEqual([(r[1], r[3]) for r in rows], [("c0", outcome)], label)
+        self.assertIn(outcome, bot.VIDEO_LEVEL_CLASSES)
+        self.assertEqual(self.all_failed_rows(), [], label)
+        self.assertEqual(self.sent_admin, [], label)                # no admin alert
+        self.assertTrue(self.chat and self.chat[-1].startswith("❌") and text in self.chat[-1].lower(), self.chat)
+
+    def test_each_loop_stops_after_the_first_channel(self):
+        for answer, outcome, text in self.CASES:
+            for label, fn, args in (("video", bot._do_download, ("video",)), ("audio", bot._do_download, ("audio",)),
+                                    ("ytms", bot._do_ytms, ()), ("yts", bot._do_yts, ())):
+                database.cleanup_channel_attempts(force=True, now=time.time() + 40 * 86400)
+                self.chat.clear()
+                with fake_ytdlp([answer]) as st:
+                    asyncio.run(fn(MagicMock(), 1, self.msg, VID, *args))
+                    self.assert_stopped([answer], st.calls, outcome, text, f"{label} {outcome}")
+
+    def test_info_step_stops_after_the_first_channel(self):
+        bot._fetch_video_info_with_fallback = self._real_fetch
+        for answer, outcome, text in self.CASES:
+            database.cleanup_channel_attempts(force=True, now=time.time() + 40 * 86400)
+            with fake_ytdlp([answer]) as st:
+                info, err, _ = asyncio.run(bot._fetch_video_info_with_fallback(VID))
+            self.assertIsNone(info)
+            self.assertIn(text, err.lower())
+            self.assertEqual(st.calls["n"], 1)
+            self.assertEqual([(r[1], r[3]) for r in self.rows("WHERE channel != '*'")], [("c0", outcome)])
+            self.assertEqual(self.all_failed_rows(), [])
+            self.assertEqual(self.sent_admin, [])
+
+    def test_stats_block_does_not_count_a_video_error_against_the_channel(self):
+        with fake_ytdlp([TWEET_NOVIDEO]):
+            asyncio.run(bot._do_download(MagicMock(), 1, self.msg, VID, "video"))
+        text = bot._channel_stats_text()
+        self.assertIn("-", text.split("\n")[3])                 # no success percentage from video-level rows only
+        self.assertIn("Requests failed on all channels: 0", text)
+
+    def test_signin_and_timeout_still_go_to_the_next_channel(self):
+        bot._fetch_video_info_with_fallback = self._real_fetch
+        for label, answers in (("signin", [SIGNIN, OK]), ("timeout", [asyncio.TimeoutError(), OK])):
+            with fake_ytdlp(answers) as st:
+                asyncio.run(bot._fetch_video_info_with_fallback(VID))
+            self.assertEqual(st.calls["n"], 2, label)
+        async def fake_info(video_id, *a, **k):
+            return {"duration": 60, "extractor": "youtube", "title": "T", "id": VID}, None, 0
+        bot._fetch_video_info_with_fallback = fake_info
+        for label, answers in (("signin", [SIGNIN]), ("timeout", [asyncio.TimeoutError()])):
+            for fn, args in ((bot._do_download, ("video",)), (bot._do_download, ("audio",)), (bot._do_ytms, ()), (bot._do_yts, ())):
+                if label == "timeout" and fn is bot._do_yts:
+                    continue  # /yts ends on a timeout by design (its own terminal prefixes), not changed here
+                with fake_ytdlp(answers) as st:
+                    asyncio.run(fn(MagicMock(), 1, self.msg, VID, *args))
+                self.assertGreaterEqual(st.calls["n"], 2, f"{label} {fn.__name__}")
+
+    def test_ambiguous_texts_stay_channel_errors(self):
+        for text in ("Sign in to confirm you're not a bot", "Video unavailable. Sign in to confirm you’re not a bot",
+                     "Video unavailable. This content isn't available, try again later.",
+                     "Video unavailable. The uploader has not made this video available in your country",
+                     "Download stalled (no data for 60 s)", "Timeout (30s)", "HTTP Error 403: Forbidden"):
+            self.assertFalse(bot._is_video_error(text), text)
+        # what the loops see is the user-facing text, not the raw yt-dlp line
+        self.assertEqual(bot._error_class(bot._public_error(RATELIMIT.decode())), "ratelimit")
+        self.assertFalse(bot._is_video_error(bot._public_error(RATELIMIT.decode())))
+        self.assertFalse(bot._is_video_error(bot._public_error(SIGNIN.decode())))
+        self.assertTrue(bot._is_video_error(bot._public_error(YT_UNAVAILABLE.decode())))
+        self.assertTrue(bot._is_video_error(bot._public_error(TWEET_NOVIDEO.decode())))
+        for text in ("ERROR: [twitter] 1: No video could be found in this tweet", "Private video.",
+                     "ERROR: [youtube] x: Video unavailable. This video is not available", "This video has been removed by the uploader",
+                     "This video is for channel members only."):
+            self.assertTrue(bot._is_video_error(text), text)
 
 
 class ConfigNames(unittest.TestCase):

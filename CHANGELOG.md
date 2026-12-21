@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.19.1] - 2026-12-21
+
+### Fixed
+- **An error about the video itself ends the channel loop at once.** A link whose error is about the video (x.com post with no video: "No video could be found in this tweet"; YouTube "Video unavailable. This video is not available"; also private, removed, members only, copyright, a live stream or premiere not yet available, unsupported link) was tried on every channel in `DOWNLOAD_CONFIG_ORDER` (ru, direct, backup, direct+cookies) and each channel got a failed attempt, so `/stats` showed direct, direct+cookies and backup at 0% and the admin alert "all routes failed" fired for such links. Now the first channel's answer ends the loop in link info, video, audio, section, `/ytms` and `/yts`, and the user gets the reason ("There is no video in this post.", "This video is not available.", "Private video.", ...). The x.com text used to reach the user as the generic "Download failed".
+- **Rule for YouTube "unavailable".** The same video can be "unavailable" on one channel and "sign in" on another, so the decision is made on the whole text. Video-level (the loop stops): "Video unavailable" / "This video is not available" / "has been removed" / "account ... terminated", private, members only, copyright, live/premiere, unsupported URL, no video in the post. Channel-level (the loop goes on): anything with "Sign in to confirm you're not a bot" (also when the text says "unavailable" too), "try again later" / rate limits, region blocks ("in your country"), timeouts, stalls, HTTP 403. A bare "Video unavailable. This video is not available" is taken at its word; that is the one residual risk if a proxy ever returns it for a video that another channel could fetch.
+- The address-limit text ("Video unavailable ... try again later") used to be turned into the fixed text "This video is not available." before the loops saw it; it is now "YouTube is limiting requests from this address. Try again later." so it stays a channel error.
+- The video download no longer retries lower resolutions (three more attempts on the same channel) or rewrites the answer into the 30 MB size-limit text when the error is "not available" about the video.
+- **Statistics.** Such attempts are stored with the existing video-level outcomes (`unsupported` for no video in a post, `unavailable`, `private`, ...), which `/stats` already leaves out of a channel's success rate; the other channels now get no attempt at all. They add no `all_failed` row, no "Requests failed on all channels" count and no admin alert. Sign-in demands and timeouts still count as channel failures and the loop goes on to the next channel.
+- Load: fewer yt-dlp runs and fewer `INSERT`s for these links (one instead of up to four, and no repeated resolutions); nothing new per row.
+- Tests: `tests/test_channel_stats.py` (`VideoErrorStopsFallback`: the x.com and YouTube examples through link info, video, audio, `/ytms` and `/yts` with a fake yt-dlp: one channel asked, outcome stored, no `all_failed`, no alert, reason shown, `/stats` block; sign-in and timeout still go to the next channel; ambiguous texts stay channel errors, also after the user-facing rewording).
+
 ## [1.19.0] - 2026-12-19
 
 ### Added
