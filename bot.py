@@ -34,7 +34,7 @@ import transports_view
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("yt_bot")
 
-VERSION = "1.19.0"
+VERSION = "1.19.2"
 # Attachments over 64 KB are not downloaded automatically. Not 1 byte: the core then also defers
 # every plain text message (commands, links) to a one-by-one "download later", which delays replies.
 DOWNLOAD_LIMIT = 65536
@@ -1271,6 +1271,8 @@ def _clean_error(err: str) -> str:
     err_lower = err.lower()
     if "there is no video in this post" in err_lower or "no video in this post" in err_lower:
         return "Instagram error: There is no video in this post."
+    if "no video could be found in this tweet" in err_lower:  # x.com / twitter.com post without a video
+        return "There is no video in this post."
     if "the page needs to be reloaded" in err_lower:
         return "YouTube error: The page needs to be reloaded (cookies in data/cookies.txt may be expired, invalid, or flagged by YouTube bot protection)."
     if "unable to download video data: http error 403: forbidden" in err_lower or "http error 403: forbidden" in err_lower:
@@ -1416,6 +1418,107 @@ def _proxy_download_args(url: str, active_proxy: str | None) -> list[str]:
     if _is_youtube_url(_make_yt_url(url)):
         args += ["--http-chunk-size", PROXY_CHUNK_SIZE]
     return args
+
+
+# ── Per-channel download settings (1.19.2) ──
+# Three switches, each set per channel by the names of DOWNLOAD_CONFIG_ORDER (a name without "+cookies" and the
+# same name with it are two channels). Found by the ru stream-drop study of 2026-12-21: the ru route stalls on the
+# first media request of "cold" videos (a full retry on the same channel passed 5 of 5), its manifest.googlevideo.com
+# handshake hangs for about 10 s on every run, and ffmpeg sections through it never worked (0 of 12).
+#   DOWNLOAD_STREAM_RETRY=ru:1,ru+cookies:1   one full repeat of a download on the same channel after a stream error
+#   DOWNLOAD_SKIP_HLS=ru,ru+cookies           yt-dlp --extractor-args youtube:skip=hls
+#   DOWNLOAD_SECTION_LOCAL=ru,ru+cookies     a video section is the normal download cut locally, not ffmpeg's --download-sections
+# Unset or empty: the defaults below (ru on, every other channel off). "none": off everywhere. Nothing secret is read.
+DEFAULT_STREAM_RETRY = {"ru": 1, "ru+cookies": 1}
+DEFAULT_SKIP_HLS = frozenset({"ru", "ru+cookies"})
+DEFAULT_SECTION_LOCAL = frozenset({"ru", "ru+cookies"})
+MAX_STREAM_RETRY = 2
+_warned_channel_settings: set[str] = set()
+
+
+def _channel_setting_items(var: str):
+    """[(name, value-or-None)] of a DOWNLOAD_* list, or None when the variable is unset or empty (= defaults).
+    Unknown names and bad values are ignored with one warning each."""
+    raw = (os.getenv(var) or "").strip().lower()
+    if not raw:
+        return None
+    items = []
+    for part in raw.split(","):
+        part = part.strip().replace(" ", "")
+        if not part or part == "none":
+            continue
+        name, sep, value = part.partition(":")
+        if name not in _CONFIG_NAMES:
+            if f"{var}:{name}" not in _warned_channel_settings:
+                _warned_channel_settings.add(f"{var}:{name}")
+                logger.warning(f"{var}: ignoring unknown channel {name!r} (known: {', '.join(_CONFIG_NAMES)})")
+            continue
+        items.append((name, value if sep else None))
+    return items
+
+
+def _channel_flag(var: str, default: frozenset, channel: str) -> bool:
+    items = _channel_setting_items(var)
+    if items is None:
+        return channel in default
+    return any(n == channel for n, _ in items)
+
+
+def _stream_retries(channel: str) -> int:
+    """Full repeats of a download on this channel after a stream error (0..MAX_STREAM_RETRY)."""
+    items = _channel_setting_items("DOWNLOAD_STREAM_RETRY")
+    if items is None:
+        return DEFAULT_STREAM_RETRY.get(channel, 0)
+    for name, value in items:
+        if name != channel:
+            continue
+        try:
+            return max(0, min(MAX_STREAM_RETRY, int(value if value is not None else 1)))
+        except ValueError:
+            if f"DOWNLOAD_STREAM_RETRY:{name}={value}" not in _warned_channel_settings:
+                _warned_channel_settings.add(f"DOWNLOAD_STREAM_RETRY:{name}={value}")
+                logger.warning(f"DOWNLOAD_STREAM_RETRY: {name}:{value} is not a number; using 0")
+            return 0
+    return 0
+
+
+def _skip_hls(channel: str) -> bool:
+    return _channel_flag("DOWNLOAD_SKIP_HLS", DEFAULT_SKIP_HLS, channel)
+
+
+def _section_local(channel: str) -> bool:
+    return _channel_flag("DOWNLOAD_SECTION_LOCAL", DEFAULT_SECTION_LOCAL, channel)
+
+
+def _current_channel(active_proxy, use_cookies: bool) -> str:
+    return _stat_channel.get() or _channel_of(active_proxy, use_cookies)
+
+
+def _youtube_extractor_args(video_id: str, player_client: str | None, custom_proxy, use_cookies: bool) -> list[str]:
+    """`--extractor-args youtube:...` for a run: the player client of a retry and/or skip=hls (channels that have
+    it on, YouTube links only). Empty when neither applies."""
+    parts = []
+    if player_client:
+        parts.append(f"player_client={player_client}")
+    url = _make_yt_url(video_id)
+    if _is_youtube_url(url) and _skip_hls(_current_channel(_get_active_proxy(url, custom_proxy), use_cookies)):
+        parts.append("skip=hls")
+    return ["--extractor-args", "youtube:" + ";".join(parts)] if parts else []
+
+
+# A failed read of the media stream (not of the page, not a verdict about the video): the first request to
+# googlevideo hangs or is cut, yt-dlp gives up after its retries.
+_STREAM_ERROR_MARKS = ("read timed out", "got error", "giving up", "more expected", "incompleteread",
+                       "connection reset", "connection aborted", "remote end closed", "download stalled")
+
+
+def _is_stream_error(err_text: str) -> bool:
+    low = (err_text or "").lower()
+    if _is_video_error(low) or "403" in low or "forbidden" in low:
+        return False
+    if _error_class(low) in ("signin", "ratelimit", "geo", "size", "busy"):
+        return False
+    return any(m in low for m in _STREAM_ERROR_MARKS)
 
 
 def _tool_env(proxy_url: str | None = None) -> dict:
@@ -1655,29 +1758,47 @@ async def _run_ytdlp(cmd: list[str], url: str, *, active_proxy: str | None, use_
                 kind = _attempt_kind(cmd, long_transfer)
                 channel = _stat_channel.get() or _channel_of(active_proxy, use_cookies)
                 video_id = _stat_video_id(url)
-                started = time.monotonic()
-                try:
-                    result = await _run_tool(full, timeout, env=_tool_env(proxy_url),
-                                             watch_dir=watch_dir, max_dir_bytes=max_dir_bytes, stall_seconds=stall)
-                except asyncio.TimeoutError:
-                    _note_attempt(kind, video_id, channel, "timeout", started)
-                    raise
-                except DownloadStalled:
-                    _note_attempt(kind, video_id, channel, "stall", started)
-                    raise
-                except DirTooLarge:
-                    _note_attempt(kind, video_id, channel, "size", started)
-                    raise
-                ck.commit()
-                rc, out, err = result
-                if rc == 0:
-                    # a run that printed nothing was filtered out by the size or duration limits
-                    filtered = not out and err and _error_class(err.decode(errors="replace")) == "size"
-                    outcome = "size" if filtered else "ok"
-                else:
-                    outcome = _error_class(err.decode(errors="replace"))
-                _note_attempt(kind, video_id, channel, outcome, started)
-                return result
+                # DOWNLOAD_STREAM_RETRY: after a stream error the whole run is repeated on this channel (a new
+                # yt-dlp process: new info, new media URL) before the caller goes to the next channel. The failed
+                # first run is stored as "retried" (not a failure: left out of the success rate and of the
+                # all-channels verdict), so a flaky stream that the repeat fixes is visible but never counts twice;
+                # only the last run carries ok or the real failure class. Link info is never repeated.
+                retries_left = _stream_retries(channel) if kind != "info" else 0
+                while True:
+                    started = time.monotonic()
+                    try:
+                        result = await _run_tool(full, timeout, env=_tool_env(proxy_url),
+                                                 watch_dir=watch_dir, max_dir_bytes=max_dir_bytes, stall_seconds=stall)
+                    except asyncio.TimeoutError:
+                        _note_attempt(kind, video_id, channel, "timeout", started)
+                        raise
+                    except DownloadStalled:
+                        if retries_left > 0:
+                            retries_left -= 1
+                            _note_attempt(kind, video_id, channel, "retried", started)
+                            logger.info(f"Download of {video_id or 'a link'} stalled on {channel}; repeating once on the same channel")
+                            continue
+                        _note_attempt(kind, video_id, channel, "stall", started)
+                        raise
+                    except DirTooLarge:
+                        _note_attempt(kind, video_id, channel, "size", started)
+                        raise
+                    ck.commit()
+                    rc, out, err = result
+                    err_text = err.decode(errors="replace")
+                    if rc == 0:
+                        # a run that printed nothing was filtered out by the size or duration limits
+                        filtered = not out and err and _error_class(err_text) == "size"
+                        outcome = "size" if filtered else "ok"
+                    else:
+                        if retries_left > 0 and _is_stream_error(err_text):
+                            retries_left -= 1
+                            _note_attempt(kind, video_id, channel, "retried", started)
+                            logger.info(f"Stream error on {channel} for {video_id or 'a link'}; repeating once on the same channel")
+                            continue
+                        outcome = _error_class(err_text)
+                    _note_attempt(kind, video_id, channel, outcome, started)
+                    return result
         finally:
             with _proc_stats_lock:
                 _proc_stats["ytdlp_active"] -= 1
@@ -1696,6 +1817,9 @@ _PUBLIC_ERRORS = (
     (("copyright",), "This video is blocked for copyright reasons."),
 )
 GENERIC_ERROR = "Download failed. Details are in the bot's log."
+# YouTube limiting an address says "Video unavailable ... try again later"; it must not be shown (or classed) as a
+# verdict about the video, so it gets its own text instead of the "not available" one.
+RATELIMIT_ERROR = "YouTube is limiting requests from this address. Try again later."
 BUSY_PREFIX = "The bot is busy"
 
 
@@ -1709,6 +1833,8 @@ def _public_error(err) -> str:
     if cleaned != text:
         return cleaned
     low = text.lower()
+    if _error_class(text) == "ratelimit":
+        return RATELIMIT_ERROR
     for needles, message in _PUBLIC_ERRORS:
         if any(n in low for n in needles):
             return message
@@ -1743,8 +1869,7 @@ async def _fetch_video_info(video_id: str, use_cookies: bool = True, custom_prox
         "--no-config",
         "--add-header", "Accept-Language: en-US,en;q=0.9",
     ]
-    if player_client:
-        cmd.extend(["--extractor-args", f"youtube:player_client={player_client}"])
+    cmd.extend(_youtube_extractor_args(video_id, player_client, custom_proxy, use_cookies))
 
     active_proxy = _get_active_proxy(url, custom_proxy)
 
@@ -1883,8 +2008,8 @@ async def _fetch_video_info_with_fallback(video_id: str, budget: float | None = 
             break
         else:
             logger.info(f"Failed to fetch video info using {cfg['desc']}: {error}. Trying next config...")
-            if error and ("there is no video in this post" in error.lower() or "no video in this post" in error.lower()):
-                logger.info(f"Fast-failing video info fallback search for non-video post: {error}")
+            if error and _is_video_error(error):
+                logger.info(f"Fast-failing video info fallback search, the error is about the video: {error}")
                 break
             if error and error.startswith("The bot is busy"):
                 break
@@ -1894,6 +2019,9 @@ async def _fetch_video_info_with_fallback(video_id: str, budget: float | None = 
     _stat_channel.set(None)
 
     return info, error, successful_idx
+
+
+SECTION_LOCAL_NOTE = "ffmpeg exited with code (section skipped on this channel: DOWNLOAD_SECTION_LOCAL)"
 
 
 def _section_fallback_error(err: str) -> bool:
@@ -1973,20 +2101,28 @@ async def _download_video(video_id: str, output_dir: str, max_height: int = 480,
     # yt-dlp's own default clients, sections included: forcing android/ios for sections gives 403 or
     # "Requested format is not available" without cookies and PO tokens. Mobile clients are only the
     # retry (player_client passed in).
-    if player_client:
-        cmd.extend(["--extractor-args", f"youtube:player_client={player_client}"])
+    cmd.extend(_youtube_extractor_args(video_id, player_client, custom_proxy, use_cookies))
     
     url = _make_yt_url(video_id)
     active_proxy = _get_active_proxy(url, custom_proxy)
 
+    is_section = start_time is not None or end_time is not None
+    local_section = is_section and _section_local(_current_channel(active_proxy, use_cookies))
+    base_err = None
     try:
-        returncode, stdout, stderr = await _run_ytdlp(
-            cmd, url, active_proxy=active_proxy, use_cookies=use_cookies, timeout=YTDLP_DOWNLOAD_TIMEOUT,
-            watch_dir=output_dir, max_dir_bytes=MAX_VIDEO_DIR_BYTES)
+        if local_section:
+            # this channel does not run ffmpeg sections (they never worked through it): no run, no attempt row;
+            # the full download below is the attempt, and the cut is local
+            returncode, stdout, stderr = 1, b"", SECTION_LOCAL_NOTE.encode()
+        else:
+            returncode, stdout, stderr = await _run_ytdlp(
+                cmd, url, active_proxy=active_proxy, use_cookies=use_cookies, timeout=YTDLP_DOWNLOAD_TIMEOUT,
+                watch_dir=output_dir, max_dir_bytes=MAX_VIDEO_DIR_BYTES)
 
         if returncode != 0:
             err = stderr.decode(errors='replace').strip()
-            _log_attempt_failure("video", video_id, err)
+            if not local_section:
+                _log_attempt_failure("video", video_id, err)
             if (start_time is not None or end_time is not None) and _section_fallback_error(err):
                 clean_base = _get_base_video_id(video_id)
                 logger.info(f"Video section download failed for {video_id} ({err[:100]}). Falling back to local trim from base video {clean_base}...")
@@ -2022,6 +2158,9 @@ async def _download_video(video_id: str, output_dir: str, max_height: int = 480,
                             os.remove(sliced_path)
                             return None, base_info, f"📦 Video exceeds {MAX_FILESIZE_MB} MB size limit"
                         return sliced_path, base_info, None
+
+            if local_section:
+                return None, base_info, base_err or "Download failed: file not found"
 
             if not player_client and _mobile_client_retry_useful(err, start_time, end_time):
                 logger.info(f"Received 403/format/ffmpeg issue downloading video for {video_id}. Retrying with mobile player_client...")
@@ -2698,8 +2837,7 @@ async def _download_audio(video_id: str, output_dir: str, duration: int, start_t
         "-o", out_template,
     ])
     # yt-dlp's default clients, sections included (see _download_video); mobile clients only as the retry
-    if player_client:
-        cmd.extend(["--extractor-args", f"youtube:player_client={player_client}"])
+    cmd.extend(_youtube_extractor_args(video_id, player_client, custom_proxy, use_cookies))
     if pp_args:
         cmd.extend(pp_args)
     
@@ -3649,7 +3787,7 @@ async def _do_ytms(bot, accid, msg, video_id: str):
                             )
                             if dl_err:
                                 last_error = dl_err
-                                if dl_err.startswith(BUSY_PREFIX):
+                                if dl_err.startswith(BUSY_PREFIX) or _is_video_error(dl_err):
                                     break
                                 continue
                             if dl_path and os.path.exists(dl_path):
@@ -4117,8 +4255,7 @@ async def _download_video_library(video_id: str, output_dir: str, use_cookies: b
         "--print-json",
         "-o", os.path.join(output_dir, f"{safe_id}.%(ext)s"),
     ]
-    if player_client:
-        cmd.extend(["--extractor-args", f"youtube:player_client={player_client}"])
+    cmd.extend(_youtube_extractor_args(video_id, player_client, custom_proxy, use_cookies))
     url = _make_yt_url(video_id)
     active_proxy = _get_active_proxy(url, custom_proxy)
     try:
@@ -4260,7 +4397,7 @@ async def _do_yts(bot, accid, msg, video_id: str):
                     if dl_err:
                         last_error = dl_err
                         dl_failed = True
-                        if dl_err.startswith(_YTS_TERMINAL_PREFIXES):
+                        if dl_err.startswith(_YTS_TERMINAL_PREFIXES) or _is_video_error(dl_err):
                             break
                         continue
                     dl_failed = False
@@ -4486,14 +4623,14 @@ async def _do_download(bot, accid, msg, video_id: str, download_type: str, edit_
                                     info = info_dl
                                 break
                             
-                            is_size_or_format_err = error and any(term in error.lower() for term in [f"{MAX_FILESIZE_MB} mb", "30 mb", "filtered", "not available", "format"])
+                            is_size_or_format_err = error and not _is_video_error(error) and any(term in error.lower() for term in [f"{MAX_FILESIZE_MB} mb", "30 mb", "filtered", "not available", "format"])
                             if is_size_or_format_err and is_youtube:
                                 logger.info(f"Retrying {video_id} with lower resolution than {h}p because of size/format limit ({error})...")
                                 continue
                             else:
                                 break
                         
-                        if error and any(term in error.lower() for term in [f"{MAX_FILESIZE_MB} mb", "30 mb", "filtered", "not available", "format"]):
+                        if error and not _is_video_error(error) and any(term in error.lower() for term in [f"{MAX_FILESIZE_MB} mb", "30 mb", "filtered", "not available", "format"]):
                             clean_base = _get_base_video_id(video_id)
                             if clean_base.startswith("http://") or clean_base.startswith("https://"):
                                 short_id = _get_cache_id(clean_base)
@@ -4531,7 +4668,7 @@ async def _do_download(bot, accid, msg, video_id: str, download_type: str, edit_
                             _react(bot, accid, req_msg_id, "❌")
                             _send(bot, accid, chat_id, f"❌ {error}")
                             return
-                        if "no video in this post" in error.lower() or "there is no video in this post" in error.lower():
+                        if _is_video_error(error):  # about the video itself: the other channels would say the same
                             _react(bot, accid, req_msg_id, "❌")
                             _send(bot, accid, chat_id, f"❌ {error}")
                             return
@@ -4804,6 +4941,11 @@ _PUBLIC_ERROR_CLASSES = ("private", "unavailable", "signin", "unsupported", "liv
 VIDEO_LEVEL_CLASSES = frozenset({"private", "unavailable", "unsupported", "live", "members", "copyright", "size"})
 
 
+# Not a verdict on a channel: the bot was busy, or a stream error was repeated on the same channel (the repeat
+# carries the real outcome). Left out of success rates, all-failed verdicts and alerts.
+NEUTRAL_OUTCOMES = frozenset({"busy", "retried"})
+
+
 def _error_class(text) -> str:
     """Outcome class of a raw yt-dlp error or of a user-facing error text, from the existing
     classification (_PUBLIC_ERRORS) plus stall, timeout, size limits, 403 and the rest as 'other'."""
@@ -4816,8 +4958,11 @@ def _error_class(text) -> str:
         return "timeout"
     if low.startswith(BUSY_PREFIX.lower()):
         return "busy"
-    if "no video in this post" in low:
+    if "no video in this post" in low or "no video could be found" in low:
         return "unsupported"
+    # A sign-in demand is a channel answer even when the same text also says "unavailable"
+    if "sign in to confirm" in low or "confirm you're not a bot" in low or "confirm you’re not a bot" in low:
+        return "signin"
     # YouTube limiting an address or a region says something about the channel, not about the video; these
     # texts also contain "video unavailable", so they come before the known-error table
     if "sign in" not in low and ("try again later" in low or "rate-limited" in low or "rate limit" in low or "too many requests" in low):
@@ -4835,6 +4980,15 @@ def _error_class(text) -> str:
     if "http error 403" in low or "forbidden" in low:
         return "forbidden"
     return "other"
+
+
+def _is_video_error(text) -> bool:
+    """The error is about the video itself (no video in the post, private, removed, unavailable, members only,
+    copyright, not yet live, unsupported link): the other channels would say the same, so the fallback loop stops
+    at once. Sign-in demands, timeouts, stalls, 403, address limits ("try again later") and region blocks stay
+    channel errors and the loop goes on. Size limits have their own handling and are not part of this."""
+    cls = _error_class(text)
+    return cls in VIDEO_LEVEL_CLASSES and cls != "size"
 
 
 def _attempt_kind(cmd: list[str], long_transfer: bool) -> str:
@@ -4868,7 +5022,7 @@ def _note_attempt(kind: str, video_id: str, channel: str, outcome: str, started:
     except Exception as e:
         logger.debug(f"channel statistics: could not record an attempt: {type(e).__name__}")
         return
-    if outcome != "ok" and outcome not in VIDEO_LEVEL_CLASSES and outcome != "busy":
+    if outcome != "ok" and outcome not in VIDEO_LEVEL_CLASSES and outcome not in NEUTRAL_OUTCOMES:
         _maybe_soft_alert()
 
 
@@ -4878,7 +5032,7 @@ def _all_failed_verdict(outcomes) -> bool:
     attempts at all (Yandex without a token, bot busy) is not a channel failure either."""
     if not outcomes or any(o in VIDEO_LEVEL_CLASSES for o in outcomes):
         return False
-    return any(o != "ok" and o != "busy" for o in outcomes)
+    return any(o != "ok" and o not in NEUTRAL_OUTCOMES for o in outcomes)
 
 
 def _note_all_failed(kind: str, video_id: str) -> None:
@@ -4986,7 +5140,7 @@ def _alert_low_success(now: float | None = None) -> bool:
     now = time.time() if now is None else now
     per_channel: dict[str, dict] = {}
     for ch, o, n in database.channel_outcome_counts(int(now) - 3600):
-        if ch != "*" and o not in VIDEO_LEVEL_CLASSES and o != "busy":
+        if ch != "*" and o not in VIDEO_LEVEL_CLASSES and o not in NEUTRAL_OUTCOMES:
             per_channel.setdefault(ch, {})[o] = n
     interval = ALERT_INTERVAL_MIN * 60
     lines = []
@@ -5046,7 +5200,7 @@ def _channel_stats_text(now: int | None = None) -> str:
             for ch in sorted(per):
                 oc = per[ch]
                 n = sum(oc.values())
-                counted = n - sum(v for k, v in oc.items() if k in VIDEO_LEVEL_CLASSES or k == "busy")
+                counted = n - sum(v for k, v in oc.items() if k in VIDEO_LEVEL_CLASSES or k in NEUTRAL_OUTCOMES)
                 pct = f"{_pct(oc.get('ok', 0), counted)}%" if counted > 0 else "-"
                 body.append(f"{ch:<{width}} {n:>4} {pct:>4} {_fmt_ms(rep['medians'].get((win, ch))):>5}  {_reasons_text(oc, 2)}")
             lines.append("```\n" + "\n".join(body) + "\n```")
