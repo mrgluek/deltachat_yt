@@ -2,6 +2,13 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.19.3] - 2026-12-23
+
+### Changed
+- **Input validation hardening** for video links and IDs. A value that is neither an http(s) link nor a video ID is answered with "That is not a video link or ID.".
+- Load: a few string and path checks per download and at most 5 extra DNS lookups per request. No new timer, query or connection.
+- Tests: `tests/test_input_validation.py`.
+
 ## [1.19.2] - 2026-12-21
 
 ### Added

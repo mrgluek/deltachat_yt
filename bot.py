@@ -34,7 +34,7 @@ import transports_view
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("yt_bot")
 
-VERSION = "1.19.2"
+VERSION = "1.19.3"
 # Attachments over 64 KB are not downloaded automatically. Not 1 byte: the core then also defers
 # every plain text message (commands, links) to a one-by-one "download later", which delays replies.
 DOWNLOAD_LIMIT = 65536
@@ -183,6 +183,8 @@ YT_URL_RE = re.compile(
     r'([a-zA-Z0-9_-]{11})'
 )
 YT_ID_RE = re.compile(r'^[a-zA-Z0-9_-]{11}$')
+# A video ID or short link hash, safe to use as a file name (always with fullmatch)
+PLAIN_ID_RE = re.compile(r'[A-Za-z0-9_-]{11,16}')
 
 
 # Other Supported Video URLs (PeerTube, Vimeo, VK, Twitter, Reddit, Insta, TikTok, etc.)
@@ -239,6 +241,23 @@ def is_safe_url(url: str) -> bool:
 YANDEX_PREVIEW_RE = re.compile(
     r'https?://(?:www\.)?yandex\.(?:ru|by|kz|com|ua)/video/preview/\d+'
 )
+
+def _is_yandex_preview_url(value: str) -> bool:
+    """The value itself is a Yandex preview link, not a URL that only contains one."""
+    return bool(YANDEX_PREVIEW_RE.match(value))
+
+
+def _is_video_ref(value: str) -> bool:
+    """What a download accepts: an http(s) URL, or a video ID / short link hash."""
+    return value.startswith(("http://", "https://")) or bool(PLAIN_ID_RE.fullmatch(value))
+
+
+def _is_inside(path: str, directory: str) -> bool:
+    """Whether path, with links and '..' resolved, is below directory."""
+    root = os.path.realpath(directory)
+    real = os.path.realpath(path)
+    return real != root and os.path.commonpath([root, real]) == root
+
 
 AUDIO_ONLY_URL_RE = re.compile(
     r'https?://(?:www\.)?(?:soundcloud\.com|music\.yandex\.(?:ru|com|by|kz)|music\.youtube\.com)/'
@@ -718,6 +737,9 @@ def _next_video_section(chapters: list[dict], ch_idx: int, start_time: int | Non
 
 
 
+YANDEX_PREVIEW_MAX_LOOKUPS = 5
+
+
 def _resolve_yandex_preview(yandex_url: str) -> str | None:
     """Resolve Yandex video preview URL to the original video URL."""
     t_param = None
@@ -749,9 +771,17 @@ def _resolve_yandex_preview(yandex_url: str) -> str | None:
         for m in re.findall(r'"host"\s*:\s*\{[^}]*"href"\s*:\s*"([^"]+)"', html):
             candidates.append(_unescape_json_string(m))
 
-        for candidate in candidates:
-            candidate = candidate.strip()
+        lookups = 0
+        for candidate in dict.fromkeys(c.strip() for c in candidates):
+            # The page is not trusted: only a public http(s) URL of a supported site is taken
+            if not candidate.startswith(("http://", "https://")):
+                continue
             if YT_URL_RE.search(candidate) or SUPPORTED_URL_RE.search(candidate):
+                if lookups >= YANDEX_PREVIEW_MAX_LOOKUPS:  # is_safe_url does a DNS lookup
+                    break
+                lookups += 1
+                if not is_safe_url(candidate):
+                    continue
                 # Append timestamp parameter if it was in the original Yandex URL
                 if t_param:
                     try:
@@ -1110,9 +1140,10 @@ def _react(bot, accid, msg_id, emoji: str):
 
 
 def _get_cache_id(video_id: str) -> str:
-    if video_id.startswith("http://") or video_id.startswith("https://"):
-        return hashlib.md5(video_id.encode()).hexdigest()[:16]
-    return video_id
+    """Name of a video's cache, thumbnail and output files: an ID as it is, anything else hashed."""
+    if PLAIN_ID_RE.fullmatch(video_id):
+        return video_id
+    return hashlib.md5(video_id.encode()).hexdigest()[:16]
 
 def _find_cached_file(video_id: str, download_type: str) -> str | None:
     """Find the cached file path if it exists, checking for different extensions and non-empty size."""
@@ -2189,6 +2220,8 @@ async def _download_video(video_id: str, output_dir: str, max_height: int = 480,
 
         info = json.loads(stdout) if stdout else {}
         filepath = info.get("_filename") or info.get("filename")
+        if filepath and not _is_inside(filepath, output_dir):
+            filepath = None
         if not filepath or not os.path.exists(filepath):
             if filepath:
                 base = os.path.splitext(filepath)[0]
@@ -2747,8 +2780,8 @@ async def _download_audio(video_id: str, output_dir: str, duration: int, start_t
 
                 # Process companion LRC for this slice if base LRC exists
                 base_lrc_candidates = [
-                    os.path.join(CACHE_DIR, f"{clean_base}.lrc"),
-                    os.path.join(output_dir, f"{clean_base}.lrc"),
+                    os.path.join(CACHE_DIR, f"{_get_cache_id(clean_base)}.lrc"),
+                    os.path.join(output_dir, f"{_get_cache_id(clean_base)}.lrc"),
                     os.path.splitext(cached_base)[0] + ".lrc"
                 ]
                 for c_lrc in base_lrc_candidates:
@@ -2922,7 +2955,7 @@ async def _download_audio(video_id: str, output_dir: str, duration: int, start_t
             filepath = expected_path
         else:
             json_path = info.get("_filename") or info.get("filename")
-            if json_path:
+            if json_path and _is_inside(json_path, output_dir):
                 base = os.path.splitext(json_path)[0]
                 for ext in ['.opus', '.mp3', '.m4a', '.webm']:
                     candidate = base + ext
@@ -3666,6 +3699,12 @@ def _save_to_navidrome(filepath: str, info: dict, music_dir: str, video_id: str 
         return None, None, str(e)
 
 
+def _refuse_video_ref(bot, accid, msg, video_id: str):
+    logger.warning(f"Refused a value that is not a video link or ID: {video_id[:100]!r}")
+    _react(bot, accid, msg.id, "❌")
+    _send(bot, accid, msg.chat_id, "❌ That is not a video link or ID.")
+
+
 def _run_ytms(bot, accid, msg, video_id: str):
     """Run /ytms in a background thread with its own event loop."""
     loop = asyncio.new_event_loop()
@@ -3690,7 +3729,7 @@ async def _do_ytms(bot, accid, msg, video_id: str):
         return
 
     # 0. Resolve Yandex preview URL if target is a Yandex preview link
-    if YANDEX_PREVIEW_RE.search(video_id):
+    if _is_yandex_preview_url(video_id):
         resolved = _resolve_yandex_preview(video_id)
         if resolved:
             video_id = resolved
@@ -3698,6 +3737,10 @@ async def _do_ytms(bot, accid, msg, video_id: str):
             _react(bot, accid, req_msg_id, "❌")
             _send(bot, accid, chat_id, "❌ Could not extract video link from Yandex preview.")
             return
+
+    if not _is_video_ref(video_id):
+        _refuse_video_ref(bot, accid, msg, video_id)
+        return
 
     logger.info(f"Starting _do_ytms for {video_id} in chat {chat_id}")
     
@@ -4317,6 +4360,10 @@ async def _do_yts(bot, accid, msg, video_id: str):
         _send(bot, accid, chat_id, f"⚠️ The Jellyfin folder `{media_dir}` does not exist in the bot. Mount it and set JELLYFIN_MEDIA_DIR (see README).")
         return
 
+    if not _is_video_ref(video_id):
+        _refuse_video_ref(bot, accid, msg, video_id)
+        return
+
     note = ""
     start_time, end_time = _parse_time_param(video_id)
     if start_time is not None or end_time is not None:
@@ -4486,7 +4533,7 @@ async def _do_download(bot, accid, msg, video_id: str, download_type: str, edit_
     req_msg_id = msg.id
 
     # 0. Resolve Yandex preview URL if target is a Yandex preview link
-    if YANDEX_PREVIEW_RE.search(video_id):
+    if _is_yandex_preview_url(video_id):
         resolved = _resolve_yandex_preview(video_id)
         if resolved:
             video_id = resolved
@@ -4494,6 +4541,10 @@ async def _do_download(bot, accid, msg, video_id: str, download_type: str, edit_
             _react(bot, accid, req_msg_id, "❌")
             _send(bot, accid, chat_id, "❌ Could not extract video link from Yandex preview.")
             return
+
+    if not _is_video_ref(video_id):
+        _refuse_video_ref(bot, accid, msg, video_id)
+        return
 
     # 0.5. If it's an audio-only platform, force audio download type
     if download_type == "video" and AUDIO_ONLY_URL_RE.search(video_id):
