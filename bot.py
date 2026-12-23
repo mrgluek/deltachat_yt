@@ -3132,24 +3132,33 @@ FILENAME_MAX_BYTES = 200
 NAVIDROME_EXISTS = "already in the library"
 
 
-def _copy_new_file(src: str, dest: str) -> bool:
-    """Copy src to dest only if dest is not there yet. False if it was (nothing is overwritten)."""
-    with open(src, "rb") as inp:
+_library_lock = threading.Lock()
+
+
+def _copy_new_file(src: str, dest: str, prepare=None) -> bool:
+    """Put a copy of src at dest unless dest exists: nothing is overwritten. The copy is made, and
+    prepare(path) run on it, under a hidden temporary name and then renamed, so a file under the final
+    name is always complete, also after a kill. False if dest was there."""
+    if os.path.lexists(dest):
+        return False
+    # the extension stays: tagging goes by it; the leading dot hides the file from library scans
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(dest), prefix=".ytms-", suffix=os.path.splitext(dest)[1])
+    try:
+        with os.fdopen(fd, "wb") as out, open(src, "rb") as inp:
+            shutil.copyfileobj(inp, out, 1024 * 1024)
+        shutil.copystat(src, tmp)  # the source's mode: a temporary file starts as 0600
+        if prepare:
+            prepare(tmp)
+        with _library_lock:
+            if os.path.lexists(dest):
+                return False
+            os.replace(tmp, dest)
+        return True
+    finally:
         try:
-            out = open(dest, "xb")
-        except FileExistsError:
-            return False
-        try:
-            with out:
-                shutil.copyfileobj(inp, out, 1024 * 1024)
-            shutil.copystat(src, dest)
-        except BaseException:
-            try:
-                os.unlink(dest)  # a partial file would count as "already there" next time
-            except OSError:
-                pass
-            raise
-    return True
+            os.unlink(tmp)  # gone already after the rename
+        except OSError:
+            pass
 
 
 def _sanitize_filename(name: str, max_length: int = 100) -> str:
@@ -3786,12 +3795,7 @@ def _save_to_navidrome(filepath: str, info: dict, music_dir: str, video_id: str 
         dest_filename = f"{dest_prefix}{album_clean}{ext}" if dest_prefix else f"{title_clean}{ext}"
         dest_path = os.path.join(target_dir, dest_filename)
         
-        if not _copy_new_file(filepath, dest_path):
-            logger.info(f"Already in the Navidrome directory, not overwritten: {dest_path}")
-            return dest_path, None, NAVIDROME_EXISTS
-        logger.info(f"Saved audio file to Navidrome directory: {dest_path}")
-
-        # Retag destination file with full chapter metadata
+        # Full chapter metadata for the copy
         tag_info = dict(info)
         tag_info["title"] = title
         tag_info["track"] = title
@@ -3803,9 +3807,15 @@ def _save_to_navidrome(filepath: str, info: dict, music_dir: str, video_id: str 
         elif chapter and ch_idx is not None:
             tag_info["track_number"] = ch_idx + 1
             tag_info["total_tracks"] = len(chapters)
-        _tag_audio_file(dest_path, tag_info, webpage_url=_make_yt_url(video_id) if video_id else None)
+        page_url = _make_yt_url(video_id) if video_id else None
+        saved = _copy_new_file(filepath, dest_path,
+                               prepare=lambda path: _tag_audio_file(path, tag_info, webpage_url=page_url))
+        if saved:
+            logger.info(f"Saved audio file to Navidrome directory: {dest_path}")
+        else:
+            logger.info(f"Already in the Navidrome directory, not overwritten: {dest_path}")
 
-        # Check for companion .lrc file
+        # Check for companion .lrc file (also for a track that was there: an earlier save may have missed it)
         dest_lrc = None
         lrc_src = os.path.splitext(filepath)[0] + ".lrc"
         if not os.path.exists(lrc_src) and video_id:
@@ -3817,7 +3827,7 @@ def _save_to_navidrome(filepath: str, info: dict, music_dir: str, video_id: str 
             if _copy_new_file(lrc_src, dest_lrc):
                 logger.info(f"Saved companion lyrics file to Navidrome directory: {dest_lrc}")
 
-        return dest_path, dest_lrc, None
+        return dest_path, dest_lrc, None if saved else NAVIDROME_EXISTS
     except Exception as e:
         logger.error(f"Failed to save audio to Navidrome directory: {e}")
         return None, None, str(e)
@@ -3995,12 +4005,10 @@ async def _do_ytms(bot, accid, msg, video_id: str):
             _send(bot, accid, chat_id, f"❌ Failed to save to Navidrome directory: {save_err}")
             return
 
-        # 4. Trigger Subsonic REST library scan
-        scan_msg = "not needed"
-        if not existed:
-            scan_ok, scan_msg = _trigger_subsonic_scan(
-                nav_url, nav_user, password=nav_password, token=nav_token, salt=nav_salt
-            )
+        # 4. Trigger Subsonic REST library scan (also for a track that was there: its scan may have failed)
+        scan_ok, scan_msg = _trigger_subsonic_scan(
+            nav_url, nav_user, password=nav_password, token=nav_token, salt=nav_salt
+        )
 
         # 5. Format response message
         part_idx, audio_parts = (None, []) if chapter else _find_audio_part(duration, start_time, end_time)

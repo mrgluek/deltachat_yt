@@ -215,6 +215,56 @@ class Library(Case):
             self.assertIsNone(error)
             self.assertTrue(os.path.exists(dest))
 
+    def test_lyrics_missed_by_an_earlier_save_are_added(self):
+        dest, lrc, _ = self._save(b"first")
+        self.assertIsNone(lrc)
+        _, lrc, error = self._save(b"second", lyrics=b"[00:01.00]words")
+        self.assertTrue(error)
+        self.assertEqual(self._read(lrc), b"[00:01.00]words")
+        self.assertEqual(self._read(dest), b"first")
+
+    def test_a_track_is_under_its_name_only_when_complete(self):
+        music = os.path.join(self.dir, "music")
+        final = os.path.join(music, "Band", "Record", "Song.opus")
+        seen = []
+        real_copy = shutil.copyfileobj
+
+        def copying(src, out, *args):
+            seen.append(os.path.exists(final))  # what a kill during the copy would leave behind
+            return real_copy(src, out, *args)
+        with patch("bot.shutil.copyfileobj", side_effect=copying), \
+             patch.object(bot, "_tag_audio_file", side_effect=lambda *a, **k: seen.append(os.path.exists(final))):
+            _, _, error = bot._save_to_navidrome(self._source(b"audio"), self.INFO, music)
+        self.assertIsNone(error)
+        self.assertEqual(seen, [False, False])
+        self.assertEqual(self._read(final), b"audio")
+        self.assertEqual(os.listdir(os.path.dirname(final)), ["Song.opus"])
+
+    def test_a_failed_copy_leaves_nothing_and_can_be_repeated(self):
+        def failing(src, out, *args):
+            out.write(b"par")
+            raise OSError("disk error")
+        with patch("bot.shutil.copyfileobj", side_effect=failing):
+            _, _, error = self._save(b"audio")
+        self.assertIn("disk error", error)
+        self.assertEqual(os.listdir(os.path.join(self.dir, "music", "Band", "Record")), [])
+        dest, _, error = self._save(b"audio")
+        self.assertIsNone(error)
+        self.assertEqual(self._read(dest), b"audio")
+
+    def test_a_track_that_appears_meanwhile_is_kept(self):
+        music = os.path.join(self.dir, "music")
+        final = os.path.join(music, "Band", "Record", "Song.opus")
+
+        def other_save(*args, **kwargs):
+            with open(final, "wb") as f:
+                f.write(b"theirs")
+        with patch.object(bot, "_tag_audio_file", side_effect=other_save):
+            _, _, error = bot._save_to_navidrome(self._source(b"ours"), self.INFO, music)
+        self.assertTrue(error)
+        self.assertEqual(self._read(final), b"theirs")
+        self.assertEqual(os.listdir(os.path.dirname(final)), ["Song.opus"])
+
     def test_saving_again_says_so_and_offers_the_next_part(self):
         info = {"title": "Song", "artist": "Band", "duration": 7000}
         cached = self._source(b"first", "cached.opus")
@@ -225,14 +275,16 @@ class Library(Case):
              patch.object(bot, "_send", side_effect=lambda *a, **k: sent.append(a[3])), \
              patch.object(bot, "_fetch_video_info_with_fallback", new=AsyncMock(return_value=(info, None, 0))), \
              patch.object(bot, "_find_cached_file", return_value=cached), patch.object(bot, "_tag_audio_file"), \
-             patch.object(bot, "_trigger_subsonic_scan", return_value=(True, "ok")) as scan, \
+             patch.object(bot, "_trigger_subsonic_scan", side_effect=[(False, "server down"), (True, "started")]) as scan, \
              patch.object(database, "add_download") as add:
             for _ in range(2):
                 asyncio.run(bot._do_ytms(MagicMock(), 1, _msg(), VID))
         self.assertIn("Saved to Navidrome library", sent[0])
         self.assertIn("Already in the Navidrome library", sent[1])
         self.assertIn("Next part 2/", sent[1])
-        self.assertEqual((scan.call_count, add.call_count), (1, 1))
+        self.assertIn("server down", sent[0])
+        self.assertIn("started", sent[1])  # the scan that failed the first time is asked for again
+        self.assertEqual((scan.call_count, add.call_count), (2, 1))
 
     def test_a_forwarded_command_does_not_run(self):
         with patch.object(bot, "_is_dc_admin", return_value=True), patch.object(bot, "_is_bot_blocked", return_value=False), \
