@@ -1005,11 +1005,12 @@ def _get_base_video_id(video_id: str) -> str:
         return m_yt.group(1)
     if video_id.startswith(("http://", "https://")):
         # other sites may name the video in the query (watch?v=...): drop only the time range
-        parts = urllib.parse.urlsplit(video_id)
-        if not parts.query:
+        if "?" not in video_id.partition("#")[0]:
             return video_id
+        parts = urllib.parse.urlsplit(video_id)
         query = "&".join(p for p in parts.query.split("&") if p.partition("=")[0] not in ("t", "start", "end"))
-        return urllib.parse.urlunsplit(parts._replace(query=query))
+        # no fragment: a later "&start=...&end=..." is appended to the end and must stay in the query
+        return urllib.parse.urlunsplit(parts._replace(query=query, fragment=""))
     base = video_id.split('?')[0].split('&')[0]
     m_range = re.match(r'^([a-zA-Z0-9_-]{11,16})_\d+_\d+$', base)
     if m_range:
@@ -1315,6 +1316,20 @@ def _get_active_proxy(url: str = None, custom_proxy: str = None) -> str | None:
     if _is_ru_service_url(url_str):
         return RU_PROXY or PROXY
     return PROXY
+
+def _channel_proxy(channel: str | None, page_url: str) -> str:
+    """Upstream ("" = direct) for a picture that belongs to page_url, which `channel` (a name as in
+    DOWNLOAD_CONFIG_ORDER) reached. Direct only when the page itself was fetched direct: a failed
+    fetch through a proxy is never repeated without it."""
+    source = (channel or "default").partition("+")[0]
+    if source == "direct":
+        return ""
+    if source == "ru" and RU_PROXY:
+        return RU_PROXY
+    if source == "backup" and BACKUP_PROXY:
+        return BACKUP_PROXY
+    return _get_active_proxy(page_url) or ""
+
 
 _active_yandex_tld = None
 
@@ -2095,6 +2110,8 @@ async def _fetch_video_info_with_fallback(video_id: str, budget: float | None = 
         _stat_channel.set(cfg.get("name"))
         info, error = await _fetch_video_info(video_id, use_cookies=cfg["use_cookies"], custom_proxy=cfg["proxy"], slot_wait=slot_wait)
         if info:
+            # Yandex Music is read through its own proxy whatever the channel
+            info["_bot_channel"] = None if info.get("extractor") == "yandexmusic" else cfg.get("name")
             successful_idx = idx
             break
         else:
@@ -2482,7 +2499,7 @@ def _tag_audio_file(filepath: str, info: dict, webpage_url: str = None):
         if thumbnail_url and (thumbnail_url.startswith("http://") or thumbnail_url.startswith("https://")):
             try:
                 data = _http_fetch(thumbnail_url, max_bytes=COVER_MAX_BYTES, total_timeout=15.0,
-                                   upstream=_get_active_proxy(url) or "",
+                                   upstream=_channel_proxy(info.get("_bot_channel"), url),
                                    headers={'User-Agent': 'DeltaChatYTBot/1.0'})
                 cover_bytes = data if _looks_like_image(data) else None
             except Exception as e:
@@ -3026,6 +3043,7 @@ async def _download_audio(video_id: str, output_dir: str, duration: int, start_t
             return None, None, "⚠️ Audio was filtered out or restricted"
 
         info = json.loads(stdout.decode(errors='replace').strip())
+        info["_bot_channel"] = _current_channel(active_proxy, use_cookies)  # for the cover art
 
         filepath = None
         expected_path = os.path.join(output_dir, f"{safe_id}.opus")
@@ -6348,7 +6366,7 @@ def _trim_thumbnails(added_bytes: int) -> None:
 _INFO_KEEP_KEYS = ("id", "title", "duration", "thumbnail", "webpage_url", "original_url", "extractor",
                    "uploader", "channel", "creator", "artist", "album", "track", "description", "chapters",
                    "release_year", "year", "upload_date", "lyrics", "orig_title", "video_title",
-                   "track_number", "total_tracks")
+                   "track_number", "total_tracks", "_bot_channel")
 _INFO_KEEP_FORMAT_KEYS = ("height", "vcodec", "acodec", "ext", "abr", "filesize", "filesize_approx")
 
 
@@ -6362,12 +6380,12 @@ def _info_cache_json(info: dict) -> str | None:
     return text if len(text) <= INFO_CACHE_MAX_ROW_BYTES else None
 
 
-def _download_thumbnail(thumbnail_url: str, safe_id: str, page_url: str = None) -> str | None:
+def _download_thumbnail(thumbnail_url: str, safe_id: str, upstream: str = None) -> str | None:
     """Download thumbnail image and save to THUMB_CACHE_DIR.
 
     The URL comes from a page chosen by a chat user, so it goes through the guard (public addresses
     only, checked on every connection and redirect hop), is capped at THUMB_MAX_BYTES and must be an
-    image (finding H2)."""
+    image (finding H2). upstream: see _channel_proxy."""
     if not thumbnail_url or not (thumbnail_url.startswith("http://") or thumbnail_url.startswith("https://")):
         return None
     if not is_safe_url(thumbnail_url):
@@ -6379,7 +6397,7 @@ def _download_thumbnail(thumbnail_url: str, safe_id: str, page_url: str = None) 
         os.makedirs(THUMB_CACHE_DIR, exist_ok=True)
         persist_thumb = os.path.join(THUMB_CACHE_DIR, f"{safe_id}.jpg")
         data = _http_fetch(thumbnail_url, max_bytes=THUMB_MAX_BYTES, total_timeout=15.0,
-                           upstream=_get_active_proxy(page_url) or "",
+                           upstream=(PROXY or "") if upstream is None else upstream,
                            headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'})
         if not _looks_like_image(data):
             logger.warning(f"Thumbnail from {thumbnail_url} is not an image; ignored")
@@ -6424,7 +6442,8 @@ def _handle_link_info(bot, accid, msg, video_id: str):
             # Check if thumb still exists, or re-download if missing
             thumb_path = cached_thumb if cached_thumb and os.path.exists(cached_thumb) else None
             if not thumb_path and info.get("thumbnail") and not repeat:
-                thumb_path = _download_thumbnail(info["thumbnail"], safe_id, video_id)
+                thumb_path = _download_thumbnail(info["thumbnail"], safe_id,
+                                                 _channel_proxy(info.get("_bot_channel"), video_id))
                 if thumb_path:
                     database.set_cached_info(video_id, info_json, thumb_path)
             _display_link_info(bot, accid, msg, video_id, info, None if repeat else thumb_path)
@@ -6453,7 +6472,8 @@ def _handle_link_info(bot, accid, msg, video_id: str):
         return
 
     # 3. Handle thumbnail (persist it)
-    thumb_path = None if repeat else _download_thumbnail(info.get("thumbnail"), safe_id, video_id)
+    thumb_path = None if repeat else _download_thumbnail(
+        info.get("thumbnail"), safe_id, _channel_proxy(info.get("_bot_channel"), video_id))
 
     # 4. Save to Cache
     try:

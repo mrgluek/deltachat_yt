@@ -279,9 +279,134 @@ class SectionBase(unittest.TestCase):
             ("https://vimeo.com/123", "https://vimeo.com/123"),
             (f"https://youtu.be/{VID}?t=5", VID),
             (f"{VID}?t=5", VID),
+            ("https://vimeo.com/1?share=copy#x", "https://vimeo.com/1?share=copy"),
+            ("https://vimeo.com/1?t=5#x", "https://vimeo.com/1"),
+            ("https://vimeo.com/1?#x", "https://vimeo.com/1"),
         ):
             with self.subTest(url=url):
                 self.assertEqual(bot._get_base_video_id(url), base)
+
+    def test_a_section_command_keeps_its_range(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        with patch.object(database, "DB_PATH", os.path.join(folder, "t.db")):
+            database.init_db()
+            for url in ("https://vimeo.com/1?share=copy#x", "https://vimeo.com/1?share=copy&t=5#x",
+                        "https://vimeo.com/2?share=copy"):
+                with self.subTest(url=url):
+                    base = bot._get_base_video_id(url)  # as the buttons of a listing are built
+                    short_id = bot._get_cache_id(base)
+                    database.add_url_mapping(short_id, base)
+                    command = bot._extract_video_id(f"{short_id}_600_1200")
+                    self.assertEqual(bot._parse_time_param(command), (600, 1200))
+
+
+class PictureRoute(Case):
+    """Thumbnails and cover art go the way the page went."""
+    PAGE = "https://vimeo.com/1"
+    INFO = {"id": "1", "title": "T", "duration": 100, "thumbnail": "https://img.example.org/t.jpg"}
+
+    def setUp(self):
+        super().setUp()
+        for name, value in (("PROXY", "http://global:1"), ("RU_PROXY", "http://ru:1"), ("BACKUP_PROXY", "http://backup:1"),
+                            ("YANDEX_PROXY", None)):
+            self.use(patch.object(bot, name, value))
+        self.seen = []
+        self.broken = False
+
+        def fetch(url, **kwargs):
+            self.seen.append(kwargs.get("upstream"))
+            if self.broken:
+                raise OSError("timed out")
+            return JPEG
+        self.use(patch.object(bot, "_http_fetch", side_effect=fetch))
+        self.use(patch.object(bot, "is_safe_url", return_value=True))
+        self.use(patch.object(bot, "_extract_chapters_from_comments", return_value=[]))
+        self.use(patch.object(bot, "_get_fallback_configs", return_value=[
+            {"use_cookies": False, "proxy": None, "name": "default", "desc": "default"},
+            {"use_cookies": False, "proxy": "", "name": "direct", "desc": "direct"}]))
+        self.use(patch.object(bot, "_link_shown", {}))
+
+    def _show(self, working_proxy, chat=2):
+        async def info(video_id, use_cookies=True, custom_proxy=None, **kwargs):
+            if custom_proxy != working_proxy:
+                return None, "Timeout (30s)"
+            return dict(self.INFO), None
+        with patch.object(bot, "_fetch_video_info", side_effect=info), patch.object(bot, "_send"), \
+             patch.object(bot, "_react"), patch.object(bot, "_is_dc_admin", return_value=False), \
+             patch.object(bot, "_note_all_failed"):
+            bot._handle_link_info(MagicMock(), 1, _msg(chat=chat), self.PAGE)
+
+    def test_a_page_reached_without_the_proxy_gets_its_thumbnail_without_it(self):
+        self._show(working_proxy="")
+        self.assertEqual(self.seen, [""])
+
+    def test_a_page_reached_through_the_proxy_never_goes_direct(self):
+        self.broken = True
+        self._show(working_proxy=None)
+        self.assertEqual(self.seen, ["http://global:1"])  # one try, no second one without the proxy
+
+    def test_a_thumbnail_fetched_again_later_uses_the_stored_route(self):
+        self.broken = True
+        self._show(working_proxy="")
+        self.broken = False
+        self._show(working_proxy=None, chat=3)  # from the stored row: no info fetch
+        self.assertEqual(self.seen, ["", ""])
+
+    def _cover(self, info):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        track = os.path.join(folder, "a.mp3")
+        with open(track, "wb") as f:
+            f.write(b"\0" * 100)
+        self.seen.clear()
+        with patch.dict(sys.modules, {"mutagen": MagicMock(), "mutagen.id3": MagicMock()}):
+            bot._tag_audio_file(track, dict(info, thumbnail=self.INFO["thumbnail"]), webpage_url=self.PAGE)
+        return self.seen
+
+    def test_cover_art_follows_the_channel(self):
+        for channel, upstream in (("direct+cookies", ""), ("backup", "http://backup:1"), ("ru", "http://ru:1"),
+                                  ("default", "http://global:1"), (None, "http://global:1")):
+            with self.subTest(channel=channel):
+                self.assertEqual(self._cover({"_bot_channel": channel} if channel else {}), [upstream])
+
+    def test_the_download_sets_the_channel_itself(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        with open(os.path.join(folder, f"{VID}.opus"), "wb") as f:
+            f.write(b"x")
+        stdout = json.dumps(dict(self.INFO, _bot_channel="direct")).encode()  # whatever the tool says
+        with patch.object(bot, "_run_ytdlp", new=AsyncMock(return_value=(0, stdout, b""))), \
+             patch.object(bot, "_process_subtitles_and_lyrics"), \
+             patch.dict(sys.modules, {"mutagen": MagicMock(), "mutagen.oggopus": MagicMock(), "mutagen.flac": MagicMock()}):
+            _, info, error = asyncio.run(bot._download_audio(VID, folder, 100, use_cookies=False,
+                                                             custom_proxy="http://backup:1"))
+        self.assertIsNone(error)
+        self.assertEqual(info["_bot_channel"], "backup")
+        self.assertEqual(self.seen, ["http://backup:1"])
+
+
+class LoadPerShownLink(Case):
+    def test_connections_and_free_space_checks_stay_bounded_with_a_full_table(self):
+        conn = sqlite3.connect(self.db)
+        conn.executemany("INSERT INTO info_cache (video_id, info_json, thumb_path) VALUES (?, ?, '')",
+                         [(f"k{i}", "x" * 2000) for i in range(2000)])
+        conn.commit()
+        conn.close()
+        self.use(patch.object(bot, "is_safe_url", return_value=True))
+        self.use(patch.object(bot, "_http_fetch", return_value=JPEG))
+        self.use(patch.object(bot, "_is_dc_admin", return_value=False))
+        self.use(patch.object(bot, "_send"))
+        self.use(patch.object(bot, "_react"))
+        info = {"id": "1", "title": "T", "duration": 100, "thumbnail": "https://img.example.org/t.jpg"}
+        self.use(patch.object(bot, "_fetch_video_info_with_fallback",
+                              new=AsyncMock(side_effect=lambda *a, **k: (dict(info), None, 0))))
+        checks = self.use(patch.object(bot, "_disk_almost_full", return_value=False))
+        with patch.object(database, "_connect", wraps=database._connect) as connect:
+            for i in range(50):
+                bot._handle_link_info(MagicMock(), 1, _msg(), f"https://vimeo.com/{i}")
+        self.assertLessEqual(connect.call_count, 50 * 5)
+        self.assertLessEqual(checks.call_count, 50 * 2)
 
 
 class YandexTrack(unittest.TestCase):

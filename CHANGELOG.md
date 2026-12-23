@@ -6,6 +6,7 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 - **Hardening** of resource limits, request checks and network settings.
+- Thumbnails and cover art are fetched over the same connection (proxy or direct) as the page they belong to.
 - `/ytms` keeps a track that is already in the library and says so; the next track or part is still offered.
 - The same short reply ("please wait", usage) is not repeated to a user within a minute.
 
