@@ -34,7 +34,7 @@ import transports_view
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("yt_bot")
 
-VERSION = "1.19.3"
+VERSION = "1.19.4"
 # Attachments over 64 KB are not downloaded automatically. Not 1 byte: the core then also defers
 # every plain text message (commands, links) to a one-by-one "download later", which delays replies.
 DOWNLOAD_LIMIT = 65536
@@ -98,6 +98,7 @@ MAX_AUDIO_DIR_BYTES = 300 * 1024 * 1024
 MAX_BASE_AUDIO_SECONDS = 4 * 3600         # longest recording a section may be cut from
 MAX_BASE_AUDIO_MB = 300
 MAX_BASE_AUDIO_DIR_BYTES = 450 * 1024 * 1024
+YANDEX_MAX_TRACK_SECONDS = 2 * 3600       # a whole Yandex Music track (sections: MAX_BASE_AUDIO_SECONDS)
 
 # Link auto-info limits (finding H3)
 LINK_INFO_USER_LIMIT = (5, 60)    # at most 5 link infos per user per 60 s
@@ -105,6 +106,11 @@ LINK_INFO_CHAT_LIMIT = (10, 60)   # and 10 per chat per 60 s
 MAX_LINK_INFO_THREADS = 12        # link-info threads alive at once
 LINK_INFO_REPEAT_SECONDS = 600    # the same link in the same chat within this time is shown without thumbnail
 THUMB_MAX_BYTES = 1024 * 1024
+THUMB_CACHE_MAX_BYTES = 100 * 1024 * 1024  # the whole thumbnail directory; the oldest go first
+THUMB_CACHE_MAX_FILES = 2000
+INFO_CACHE_MAX_ROW_BYTES = 128 * 1024      # a link's stored metadata; a bigger one is not stored
+TOOL_MAX_STDOUT_BYTES = 16 * 1024 * 1024   # a tool that prints more is killed (a yt-dlp JSON is far smaller)
+TOOL_MAX_STDERR_BYTES = 1024 * 1024        # only the end of stderr is kept
 COVER_MAX_BYTES = 2 * 1024 * 1024
 
 # Thread-safe refcounted locks for per-video synchronization
@@ -983,11 +989,27 @@ def _format_time_range(start_sec: int | float | None, end_sec: int | float | Non
     return f"{_format_duration(start_sec)}-{_format_duration(end_sec)}"
 
 
+def _time_range_error(start_time: int | None, end_time: int | None) -> str | None:
+    """Why a requested range cannot be cut, or None. 0 is a value, not "not given"."""
+    if (start_time is not None and start_time < 0) or (end_time is not None and end_time < 0):
+        return "Time values cannot be negative"
+    if end_time is not None and end_time <= (start_time or 0):
+        return "End time must be after start time"
+    return None
+
+
 def _get_base_video_id(video_id: str) -> str:
     """Extract clean video ID or short hash without query string or time range parameters."""
     m_yt = YT_URL_RE.search(video_id)
     if m_yt:
         return m_yt.group(1)
+    if video_id.startswith(("http://", "https://")):
+        # other sites may name the video in the query (watch?v=...): drop only the time range
+        parts = urllib.parse.urlsplit(video_id)
+        if not parts.query:
+            return video_id
+        query = "&".join(p for p in parts.query.split("&") if p.partition("=")[0] not in ("t", "start", "end"))
+        return urllib.parse.urlunsplit(parts._replace(query=query))
     base = video_id.split('?')[0].split('&')[0]
     m_range = re.match(r'^([a-zA-Z0-9_-]{11,16})_\d+_\d+$', base)
     if m_range:
@@ -1245,7 +1267,6 @@ RU_SERVICE_DOMAINS = (
     "vkvideo.ru",
     "vk.ru",
     "rutube.ru",
-    "yandex.",
     "ya.ru",
     "dzen.ru",
     "ok.ru",
@@ -1256,28 +1277,31 @@ RU_SERVICE_DOMAINS = (
     "ntv.ru",
 )
 
+_YANDEX_HOST_RE = re.compile(
+    r'(?:^|\.)(?:yandex\.(?:ru|by|kz|uz|ua|com|com\.tr|net|az|am|ge|kg|md|tj|tm)|ya\.ru)$')
+
+
+def _url_host(url: str) -> str:
+    """Host of an http(s) URL, lower case; "" for anything else."""
+    try:
+        parts = urllib.parse.urlsplit(url or "")
+        if parts.scheme.lower() not in ("http", "https"):
+            return ""
+        return (parts.hostname or "").rstrip(".")
+    except ValueError:
+        return ""
+
+
+def _is_yandex_url(url: str) -> bool:
+    return bool(_YANDEX_HOST_RE.search(_url_host(url)))
+
+
 def _is_ru_service_url(url: str) -> bool:
-    """Detect if a URL belongs to a Russian video/music streaming service."""
-    if not url:
+    """Detect if a URL belongs to a Russian video/music streaming service (by its host only)."""
+    host = _url_host(url)
+    if not host:
         return False
-    url_lower = url.lower()
-    if url_lower.startswith("http://") or url_lower.startswith("https://"):
-        try:
-            from urllib.parse import urlparse
-            netloc = urlparse(url_lower).netloc
-            host = netloc.split(":")[0]
-            for d in RU_SERVICE_DOMAINS:
-                if d.endswith("."):
-                    if d[:-1] in host.split("."):
-                        return True
-                elif host == d or host.endswith("." + d):
-                    return True
-        except Exception:
-            pass
-    for d in RU_SERVICE_DOMAINS:
-        if d in url_lower:
-            return True
-    return False
+    return _is_yandex_url(url) or any(host == d or host.endswith("." + d) for d in RU_SERVICE_DOMAINS)
 
 def _get_active_proxy(url: str = None, custom_proxy: str = None) -> str | None:
     """Determine the active proxy to use for a given URL based on service and overrides."""
@@ -1286,10 +1310,9 @@ def _get_active_proxy(url: str = None, custom_proxy: str = None) -> str | None:
     if not url:
         return PROXY
     url_str = _make_yt_url(url)
-    url_lower = url_str.lower()
-    if "yandex." in url_lower or "ya.ru" in url_lower:
+    if _is_yandex_url(url_str):
         return YANDEX_PROXY or RU_PROXY or PROXY
-    if _is_ru_service_url(url_lower):
+    if _is_ru_service_url(url_str):
         return RU_PROXY or PROXY
     return PROXY
 
@@ -1361,6 +1384,10 @@ class SlotBusy(Exception):
 
 class DirTooLarge(Exception):
     """The watched directory grew over its cap and the process group was killed."""
+
+
+class OutputTooLarge(DirTooLarge):
+    """The command printed more than TOOL_MAX_STDOUT_BYTES and the process group was killed."""
 
 
 class DownloadStalled(Exception):
@@ -1563,6 +1590,39 @@ def _tool_env(proxy_url: str | None = None) -> dict:
     return env
 
 
+async def _communicate_capped(proc) -> tuple[bytes, bytes]:
+    """proc.communicate() with bounded memory: too much stdout kills the group, stderr keeps its end."""
+    async def read_stdout():
+        chunks, size = [], 0
+        while chunk := await proc.stdout.read(65536):
+            size += len(chunk)
+            if size > TOOL_MAX_STDOUT_BYTES:
+                chunks.clear()
+                _kill_group(proc)
+                while await proc.stdout.read(65536):
+                    pass
+                raise OutputTooLarge()
+            chunks.append(chunk)
+        return b"".join(chunks)
+
+    async def read_stderr():
+        tail = bytearray()
+        while chunk := await proc.stderr.read(65536):
+            tail += chunk
+            if len(tail) > TOOL_MAX_STDERR_BYTES:
+                del tail[:-TOOL_MAX_STDERR_BYTES]
+        return bytes(tail)
+
+    tasks = [asyncio.ensure_future(read_stdout()), asyncio.ensure_future(read_stderr())]
+    try:
+        stdout, stderr = await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            task.cancel()
+    await proc.wait()
+    return stdout, stderr
+
+
 async def _run_tool(cmd: list[str], timeout: float, *, env: dict | None = None,
                     watch_dir: str | None = None, max_dir_bytes: int | None = None,
                     stall_seconds: float | None = None):
@@ -1574,7 +1634,7 @@ async def _run_tool(cmd: list[str], timeout: float, *, env: dict | None = None,
     max_dir_bytes, which caps downloads whose size the server never announces (finding M2).
     With stall_seconds the group is also killed when the directory has not changed for that long after it
     first grew (the time before the first byte is yt-dlp's own extraction and has its own timeouts).
-    Raises asyncio.TimeoutError, DirTooLarge or DownloadStalled."""
+    Raises asyncio.TimeoutError, DirTooLarge (OutputTooLarge for too much stdout) or DownloadStalled."""
     proc = await asyncio.create_subprocess_exec(
         *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         start_new_session=True, env=env,
@@ -1602,7 +1662,7 @@ async def _run_tool(cmd: list[str], timeout: float, *, env: dict | None = None,
                     return
         watcher = asyncio.ensure_future(_watch())
     try:
-        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+        stdout, stderr = await asyncio.wait_for(_communicate_capped(proc), timeout=timeout)
     except BaseException:
         _kill_group(proc)
         try:
@@ -1961,7 +2021,7 @@ def _default_fallback_configs(video_id: str | None, cookies_exist: bool) -> list
     is_ru = _is_ru_service_url(url)
     if is_ru and (RU_PROXY or YANDEX_PROXY):
         proxy_desc = "RU proxy"
-    elif "yandex." in url.lower() and YANDEX_PROXY:
+    elif _is_yandex_url(url) and YANDEX_PROXY:
         proxy_desc = "Yandex proxy"
     else:
         proxy_desc = "default proxy"
@@ -2422,6 +2482,7 @@ def _tag_audio_file(filepath: str, info: dict, webpage_url: str = None):
         if thumbnail_url and (thumbnail_url.startswith("http://") or thumbnail_url.startswith("https://")):
             try:
                 data = _http_fetch(thumbnail_url, max_bytes=COVER_MAX_BYTES, total_timeout=15.0,
+                                   upstream=_get_active_proxy(url) or "",
                                    headers={'User-Agent': 'DeltaChatYTBot/1.0'})
                 cover_bytes = data if _looks_like_image(data) else None
             except Exception as e:
@@ -2619,8 +2680,18 @@ async def _download_audio(video_id: str, output_dir: str, duration: int, start_t
         try:
             loop = asyncio.get_event_loop()
             info = await loop.run_in_executor(None, _fetch_yandex_metadata, track_id, token)
-            await loop.run_in_executor(None, _download_yandex_track, track_id, token, final_filepath)
+            # the whole track is fetched even for a section of it, into memory by the library: limit it first
+            cut = for_slicing or start_time is not None or end_time is not None
+            max_seconds = MAX_BASE_AUDIO_SECONDS if cut else YANDEX_MAX_TRACK_SECONDS
+            max_source_mb = MAX_BASE_AUDIO_MB if cut else MAX_AUDIO_SOURCE_MB
+            if (info.get("duration") or 0) > max_seconds:
+                return None, None, f"⏱ Audio is longer than {max_seconds // 60} minutes"
+            async with _slot(_ytdlp_slots, SLOT_WAIT_DOWNLOAD):
+                await loop.run_in_executor(None, _download_yandex_track, track_id, token, final_filepath)
             filepath = final_filepath
+            if os.path.getsize(filepath) > max_source_mb * 1024 * 1024:
+                os.remove(filepath)
+                return None, info, f"📦 Audio file exceeds {MAX_FILESIZE_MB} MB"
             
             # If duration is long (> 10 min), transcode to mono/opus at 64k to save bandwidth/size
             if duration > 600:
@@ -2681,7 +2752,12 @@ async def _download_audio(video_id: str, output_dir: str, duration: int, start_t
                         with open(lrc_path, "w", encoding="utf-8") as f:
                             f.write(lrc_content)
 
+            if not for_slicing and os.path.getsize(filepath) > MAX_FILESIZE_BYTES:
+                os.remove(filepath)
+                return None, info, f"📦 Audio file exceeds {MAX_FILESIZE_MB} MB"
             return filepath, info, None
+        except SlotBusy:
+            return None, None, "The bot is busy right now, please try again in a minute."
         except Exception as e:
             logger.error(f"Yandex Music native download failed: {e}")
             return None, None, "Yandex Music error: could not download the track (details are in the bot's log)."
@@ -2723,7 +2799,9 @@ async def _download_audio(video_id: str, output_dir: str, duration: int, start_t
                             _trim_cache_size()
                             if base_info:
                                 try:
-                                    database.set_cached_info(clean_base, json.dumps(base_info), "")
+                                    info_json = _info_cache_json(base_info)
+                                    if info_json:
+                                        database.set_cached_info(clean_base, info_json, "")
                                 except Exception:
                                     pass
                     finally:
@@ -3032,15 +3110,41 @@ def _get_navidrome_config() -> tuple[str | None, str | None, str | None, str | N
     return url, user, password, token, salt, music_dir
 
 
+FILENAME_MAX_BYTES = 200
+NAVIDROME_EXISTS = "already in the library"
+
+
+def _copy_new_file(src: str, dest: str) -> bool:
+    """Copy src to dest only if dest is not there yet. False if it was (nothing is overwritten)."""
+    with open(src, "rb") as inp:
+        try:
+            out = open(dest, "xb")
+        except FileExistsError:
+            return False
+        try:
+            with out:
+                shutil.copyfileobj(inp, out, 1024 * 1024)
+            shutil.copystat(src, dest)
+        except BaseException:
+            try:
+                os.unlink(dest)  # a partial file would count as "already there" next time
+            except OSError:
+                pass
+            raise
+    return True
+
+
 def _sanitize_filename(name: str, max_length: int = 100) -> str:
     """Sanitize directory and file names for cross-platform compatibility."""
     if not name:
         return "Unknown"
     cleaned = re.sub(r'[\\/*?:"<>|\x00-\x1f]', '_', str(name))
     cleaned = re.sub(r'\s+', ' ', cleaned).strip('. ')
-    if not cleaned:
-        return "Unknown"
-    return cleaned[:max_length].rstrip('. ')
+    cleaned = cleaned[:max_length]
+    # file systems limit a name to 255 bytes; leave room for a part number and the extension
+    while len(cleaned.encode("utf-8", "surrogatepass")) > FILENAME_MAX_BYTES:
+        cleaned = cleaned[:-1]
+    return cleaned.rstrip('. ') or "Unknown"
 
 
 def _trigger_subsonic_scan(server_url: str, user: str, password: str = None, token: str = None, salt: str = None) -> tuple[bool, str]:
@@ -3664,7 +3768,9 @@ def _save_to_navidrome(filepath: str, info: dict, music_dir: str, video_id: str 
         dest_filename = f"{dest_prefix}{album_clean}{ext}" if dest_prefix else f"{title_clean}{ext}"
         dest_path = os.path.join(target_dir, dest_filename)
         
-        shutil.copy2(filepath, dest_path)
+        if not _copy_new_file(filepath, dest_path):
+            logger.info(f"Already in the Navidrome directory, not overwritten: {dest_path}")
+            return dest_path, None, NAVIDROME_EXISTS
         logger.info(f"Saved audio file to Navidrome directory: {dest_path}")
 
         # Retag destination file with full chapter metadata
@@ -3690,8 +3796,8 @@ def _save_to_navidrome(filepath: str, info: dict, music_dir: str, video_id: str 
                 lrc_src = candidate
         if os.path.exists(lrc_src):
             dest_lrc = os.path.join(target_dir, f"{title_clean}.lrc")
-            shutil.copy2(lrc_src, dest_lrc)
-            logger.info(f"Saved companion lyrics file to Navidrome directory: {dest_lrc}")
+            if _copy_new_file(lrc_src, dest_lrc):
+                logger.info(f"Saved companion lyrics file to Navidrome directory: {dest_lrc}")
 
         return dest_path, dest_lrc, None
     except Exception as e:
@@ -3770,6 +3876,11 @@ async def _do_ytms(bot, accid, msg, video_id: str):
             duration = 0
         full_url = _extract_video_id(video_id) or video_id
         start_time, end_time = _parse_time_param(full_url)
+        range_error = _time_range_error(start_time, end_time)
+        if range_error:
+            _react(bot, accid, req_msg_id, "❌")
+            _send(bot, accid, chat_id, f"❌ {range_error}")
+            return
         chapters = _get_video_chapters(info)
         ch_idx, chapter = _find_chapter(chapters, start_time, end_time)
 
@@ -3860,15 +3971,18 @@ async def _do_ytms(bot, accid, msg, video_id: str):
         # 3. Save to Navidrome directory
         _react(bot, accid, req_msg_id, "⌛")
         dest_path, dest_lrc, save_err = _save_to_navidrome(filepath, info, music_dir, video_id=video_id, total_duration=duration)
-        if save_err:
+        existed = save_err == NAVIDROME_EXISTS
+        if save_err and not existed:
             _react(bot, accid, req_msg_id, "❌")
             _send(bot, accid, chat_id, f"❌ Failed to save to Navidrome directory: {save_err}")
             return
 
         # 4. Trigger Subsonic REST library scan
-        scan_ok, scan_msg = _trigger_subsonic_scan(
-            nav_url, nav_user, password=nav_password, token=nav_token, salt=nav_salt
-        )
+        scan_msg = "not needed"
+        if not existed:
+            scan_ok, scan_msg = _trigger_subsonic_scan(
+                nav_url, nav_user, password=nav_password, token=nav_token, salt=nav_salt
+            )
 
         # 5. Format response message
         part_idx, audio_parts = (None, []) if chapter else _find_audio_part(duration, start_time, end_time)
@@ -3891,14 +4005,14 @@ async def _do_ytms(bot, accid, msg, video_id: str):
 
         rel_path = os.path.relpath(dest_path, music_dir)
         dur_str = _format_duration(effective_duration) if effective_duration else "?"
-        filesize = os.path.getsize(filepath)
+        filesize = os.path.getsize(dest_path if existed else filepath)
         size_str = _format_size(filesize)
         ext_str = os.path.splitext(filepath)[1].lower().replace(".", "").upper()
         lyrics_suffix = " + 📝 Lyrics" if dest_lrc else ""
         clean_base = _get_base_video_id(video_id)
 
         caption = (
-            f"💾 **Saved to Navidrome library!**\n\n"
+            f"{'ℹ️ **Already in the Navidrome library, nothing was overwritten.**' if existed else '💾 **Saved to Navidrome library!**'}\n\n"
             f"🎵 **Title:** {title}\n"
             f"👤 **Artist:** {artist}\n"
             f"💿 **Album:** {album}\n"
@@ -3933,8 +4047,9 @@ async def _do_ytms(bot, accid, msg, video_id: str):
             caption += f"\n💿 Download audio: /ytm_{short_id}_{next_s}_{next_e}"
 
         _send(bot, accid, chat_id, caption)
-        _react(bot, accid, req_msg_id, "☑️")
-        database.add_download(chat_id, msg.from_id, video_id, title, int(effective_duration or 0), "audio_navidrome", filesize)
+        _react(bot, accid, req_msg_id, "ℹ️" if existed else "☑️")
+        if not existed:
+            database.add_download(chat_id, msg.from_id, video_id, title, int(effective_duration or 0), "audio_navidrome", filesize)
 
     except Exception as e:
         logger.error(f"Error in _do_ytms for {video_id}: {e}", exc_info=True)
@@ -4637,9 +4752,10 @@ async def _do_download(bot, accid, msg, video_id: str, download_type: str, edit_
                         _send(bot, accid, chat_id, "❌ End time parameter is too large (maximum is 2 hours)")
                         shutil.rmtree(tmpdir, ignore_errors=True)
                         return
-                    if start_time and end_time and end_time <= start_time:
+                    range_error = _time_range_error(start_time, end_time)
+                    if range_error:
                         _react(bot, accid, req_msg_id, "❌")
-                        _send(bot, accid, chat_id, "❌ End time must be after start time")
+                        _send(bot, accid, chat_id, f"❌ {range_error}")
                         shutil.rmtree(tmpdir, ignore_errors=True)
                         return
 
@@ -4941,12 +5057,12 @@ def _handle_download_command(bot, accid, event, download_type: str, payload: str
                 video_id = _extract_video_id(quoted_text)
 
     if not video_id:
-        _send(bot, accid, msg.chat_id,
-              f"Usage: /{download_type == 'video' and 'yt' or 'ytm'} <youtube_url_or_video_id>")
+        _notice(bot, accid, msg,
+                f"Usage: /{download_type == 'video' and 'yt' or 'ytm'} <youtube_url_or_video_id>")
         return
 
     if _is_rate_limited(bot, accid, msg.from_id):
-        _send(bot, accid, msg.chat_id, f"⏱ Please wait {RATE_LIMIT_SECONDS}s between downloads.")
+        _notice(bot, accid, msg, f"⏱ Please wait {RATE_LIMIT_SECONDS}s between downloads.")
         return
 
     t = threading.Thread(target=_run_download, args=(bot, accid, msg, video_id, download_type), daemon=True)
@@ -5460,8 +5576,13 @@ def ytms_command(bot, accid, event):
 
     logger.info(f"Received /ytms command in chat {msg.chat_id} from {msg.from_id}")
 
+    if getattr(msg, "is_forwarded", False):
+        # a forwarded text comes from the admin's contact id but was written by someone else
+        _notice(bot, accid, msg, "❌ /ytms does not run on forwarded messages. Type the command yourself.")
+        return
+
     if not _is_dc_admin(bot, accid, msg.from_id):
-        _send(bot, accid, msg.chat_id, "❌ Only the bot administrator can use /ytms.")
+        _notice(bot, accid, msg, "❌ Only the bot administrator can use /ytms.")
         return
 
     payload = (msg.text or "").strip()
@@ -5509,11 +5630,11 @@ def yts_command(bot, accid, event):
 
     if getattr(msg, "is_forwarded", False):
         # a forwarded text comes from the admin's contact id but was written by someone else
-        _send(bot, accid, msg.chat_id, "❌ /yts does not run on forwarded messages. Type the command yourself.")
+        _notice(bot, accid, msg, "❌ /yts does not run on forwarded messages. Type the command yourself.")
         return
 
     if not _is_dc_admin(bot, accid, msg.from_id):
-        _send(bot, accid, msg.chat_id, "❌ Only the bot administrator can use /yts.")
+        _notice(bot, accid, msg, "❌ Only the bot administrator can use /yts.")
         return
 
     payload = (msg.text or "").strip()
@@ -5594,10 +5715,10 @@ def cookies_command(bot, accid, event):
         return
     logger.info(f"Received /cookies command in chat {msg.chat_id} from {msg.from_id}")
     if getattr(msg, "is_forwarded", False):
-        _send(bot, accid, msg.chat_id, "❌ /cookies does not run on forwarded messages. Send the file yourself.")
+        _notice(bot, accid, msg, "❌ /cookies does not run on forwarded messages. Send the file yourself.")
         return
     if not _is_dc_admin(bot, accid, msg.from_id):
-        _send(bot, accid, msg.chat_id, "❌ Only the bot administrator can use /cookies.")
+        _notice(bot, accid, msg, "❌ Only the bot administrator can use /cookies.")
         return
     if not _is_private_chat(bot, accid, msg.chat_id):
         _send(bot, accid, msg.chat_id, "❌ /cookies works only in a private chat with the bot.")
@@ -5619,7 +5740,10 @@ def _get_help_chat_id(bot, accid, msg):
 def help_command(bot, accid, event):
     msg = event.msg
     logger.info(f"Received /help command in chat {msg.chat_id} from {msg.from_id}")
-    if _is_dc_admin(bot, accid, msg.from_id):
+    is_admin = _is_dc_admin(bot, accid, msg.from_id)
+    if not is_admin and not _reply_allowed(msg.from_id, "help", INFO_COMMAND_LIMIT):
+        return
+    if is_admin:
         # the admin's help includes a Navidrome check (cached, but the first one takes a network round trip)
         _spawn(_help_reply, bot, accid, msg)
     else:
@@ -5640,7 +5764,7 @@ def transports_command(bot, accid, event):
     msg = event.msg
     logger.info(f"Received /transports command in chat {msg.chat_id} from {msg.from_id}")
     if not _is_dc_admin(bot, accid, msg.from_id):
-        _send(bot, accid, msg.chat_id, "❌ Only the bot administrator can use /transports.")
+        _notice(bot, accid, msg, "❌ Only the bot administrator can use /transports.")
         return
 
     try:
@@ -5708,7 +5832,7 @@ def addtransport_command(bot, accid, event):
     """Add a backup mail relay (transport). Admin only."""
     msg = event.msg
     if not _is_dc_admin(bot, accid, msg.from_id):
-        _send(bot, accid, msg.chat_id, "❌ Only the bot administrator can use /addtransport.")
+        _notice(bot, accid, msg, "❌ Only the bot administrator can use /addtransport.")
         return
 
     if not _is_private_chat(bot, accid, msg.chat_id):
@@ -5755,7 +5879,7 @@ def setprimary_command(bot, accid, event):
     """Deprecated: the core no longer uses configured_addr to pick the SMTP relay."""
     msg = event.msg
     if not _is_dc_admin(bot, accid, msg.from_id):
-        _send(bot, accid, msg.chat_id, "❌ Only the bot administrator can use /setprimary.")
+        _notice(bot, accid, msg, "❌ Only the bot administrator can use /setprimary.")
         return
     _send(bot, accid, msg.chat_id, f"⚠️ /setprimary is deprecated and disabled. {RELAY_SELECTION_NOTE}")
 
@@ -5764,7 +5888,7 @@ def resilient_command(bot, accid, event):
     """Deprecated: relay failover is handled by the core."""
     msg = event.msg
     if not _is_dc_admin(bot, accid, msg.from_id):
-        _send(bot, accid, msg.chat_id, "❌ Only the bot administrator can use /resilient.")
+        _notice(bot, accid, msg, "❌ Only the bot administrator can use /resilient.")
         return
     _send(bot, accid, msg.chat_id, f"⚠️ /resilient is deprecated and disabled. {RELAY_SELECTION_NOTE}")
 
@@ -5773,7 +5897,7 @@ def rmtransport_command(bot, accid, event):
     """Remove a mail relay (transport). Admin only."""
     msg = event.msg
     if not _is_dc_admin(bot, accid, msg.from_id):
-        _send(bot, accid, msg.chat_id, "❌ Only the bot administrator can use /rmtransport.")
+        _notice(bot, accid, msg, "❌ Only the bot administrator can use /rmtransport.")
         return
 
     addr = event.payload.strip() if event.payload else ""
@@ -5817,7 +5941,7 @@ def stats_command(bot, accid, event):
     minutes), so for the admin the reply is built in a thread and the event thread stays free."""
     if _is_dc_admin(bot, accid, event.msg.from_id):
         _spawn(_stats_reply, bot, accid, event, True)
-    else:
+    elif _reply_allowed(event.msg.from_id, "stats", INFO_COMMAND_LIMIT):
         _stats_reply(bot, accid, event, False)
 
 
@@ -5880,6 +6004,8 @@ def _stats_reply(bot, accid, event, is_admin):
 @dc_cli.on(events.NewMessage(command="/donate"))
 def donate_command(bot, accid, event):
     msg = event.msg
+    if not _reply_allowed(msg.from_id, "donate", INFO_COMMAND_LIMIT):
+        return
     _send(bot, accid, msg.chat_id,
           "❤️ Support Bot Development\n\n"
           "If you find this bot useful, you can support its development:\n\n"
@@ -6002,10 +6128,38 @@ def _link_info_allowed(chat_id: int, from_id: int, now: float | None = None) -> 
             return False
         for key in (ukey, ckey):
             _link_info_hits.setdefault(key, collections.deque()).append(now)
-        if len(_link_info_hits) > 1000:
-            for key in [k for k, dq in _link_info_hits.items() if not dq or now - dq[-1] > 120]:
-                del _link_info_hits[key]
+        _prune_hits(now)
         return True
+
+
+NOTICE_LIMIT = (1, 60)         # "please wait", usage and refusal notices: one of a kind per user per minute
+INFO_COMMAND_LIMIT = (3, 60)   # /help, /stats, /donate answers per user per minute
+
+
+def _reply_allowed(from_id: int, kind: str, limit: tuple[int, int] = NOTICE_LIMIT, now: float | None = None) -> bool:
+    """True and records the reply if this user is under the limit for this kind of reply."""
+    now = time.monotonic() if now is None else now
+    key = ("r", kind, from_id)
+    with _link_info_lock:
+        if not _window_ok(key, limit, now):
+            return False
+        _link_info_hits.setdefault(key, collections.deque()).append(now)
+        _prune_hits(now)
+        return True
+
+
+def _prune_hits(now: float) -> None:
+    """Forget idle rate-limit entries. The caller holds _link_info_lock."""
+    if len(_link_info_hits) > 1000:
+        for key in [k for k, dq in _link_info_hits.items() if not dq or now - dq[-1] > 120]:
+            del _link_info_hits[key]
+
+
+def _notice(bot, accid, msg, text: str) -> None:
+    """A short reply anyone can provoke (wait, usage, refusal): the same text is not repeated to a user
+    within its window."""
+    if _reply_allowed(msg.from_id, text):
+        _send(bot, accid, msg.chat_id, text)
 
 
 def _mark_link_shown(chat_id: int, video_id: str, now: float | None = None) -> bool:
@@ -6112,7 +6266,7 @@ def on_new_message(bot, accid, event):
         logger.info(f"Auto-detected supported link in chat {msg.chat_id} from {msg.from_id}: {video_id}")
         if _is_instagram_reel(video_id):
             if _is_rate_limited(bot, accid, msg.from_id):
-                _send(bot, accid, msg.chat_id, f"⏱ Please wait {RATE_LIMIT_SECONDS}s between downloads.")
+                _notice(bot, accid, msg, f"⏱ Please wait {RATE_LIMIT_SECONDS}s between downloads.")
                 return
             _react(bot, accid, msg.id, "🤖")
             t = threading.Thread(target=_run_download, args=(bot, accid, msg, video_id, "video"), daemon=True)
@@ -6142,7 +6296,73 @@ def _looks_like_image(data: bytes) -> bool:
     return data.startswith(_IMAGE_MAGIC) or (data[:4] == b"RIFF" and data[8:12] == b"WEBP")
 
 
-def _download_thumbnail(thumbnail_url: str, safe_id: str) -> str | None:
+def _disk_almost_full() -> bool:
+    """Less than 10% free where the bot keeps its data (the limit downloads are refused at)."""
+    try:
+        usage = shutil.disk_usage(os.path.dirname(THUMB_CACHE_DIR) or ".")
+    except OSError:
+        return False
+    return usage.free / usage.total < 0.10
+
+
+_thumb_trim_lock = threading.Lock()
+_thumb_usage = None  # [bytes, files] as of the last scan plus what was added since
+
+
+def _trim_thumbnails(added_bytes: int) -> None:
+    """Keep the thumbnail directory within its limits. The directory is scanned only on the first
+    call and when the running total crosses a limit; a trim then goes down to 80% of it."""
+    global _thumb_usage
+    with _thumb_trim_lock:
+        if _thumb_usage is not None:
+            _thumb_usage[0] += added_bytes
+            _thumb_usage[1] += 1
+            if _thumb_usage[0] <= THUMB_CACHE_MAX_BYTES and _thumb_usage[1] <= THUMB_CACHE_MAX_FILES:
+                return
+        files, total = [], 0
+        for entry in os.scandir(THUMB_CACHE_DIR):
+            try:
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                st = entry.stat()
+            except OSError:
+                continue
+            files.append((st.st_mtime, st.st_size, entry.path))
+            total += st.st_size
+        count = len(files)
+        if total > THUMB_CACHE_MAX_BYTES or count > THUMB_CACHE_MAX_FILES:
+            files.sort()  # oldest first
+            for _mtime, size, path in files:
+                if total <= THUMB_CACHE_MAX_BYTES * 0.8 and count <= THUMB_CACHE_MAX_FILES * 0.8:
+                    break
+                try:
+                    os.remove(path)
+                except OSError:
+                    continue
+                total -= size
+                count -= 1
+        _thumb_usage = [total, count]
+
+
+# What the bot reads from a link's stored metadata (the listing and the tags of a section)
+_INFO_KEEP_KEYS = ("id", "title", "duration", "thumbnail", "webpage_url", "original_url", "extractor",
+                   "uploader", "channel", "creator", "artist", "album", "track", "description", "chapters",
+                   "release_year", "year", "upload_date", "lyrics", "orig_title", "video_title",
+                   "track_number", "total_tracks")
+_INFO_KEEP_FORMAT_KEYS = ("height", "vcodec", "acodec", "ext", "abr", "filesize", "filesize_approx")
+
+
+def _info_cache_json(info: dict) -> str | None:
+    """The JSON stored in info_cache: only the fields the bot reads; None if it is still too big."""
+    slim = {k: info[k] for k in _INFO_KEEP_KEYS if k in info}
+    if isinstance(info.get("formats"), list):
+        slim["formats"] = [{k: f[k] for k in _INFO_KEEP_FORMAT_KEYS if k in f}
+                           for f in info["formats"] if isinstance(f, dict)]
+    text = json.dumps(slim)
+    return text if len(text) <= INFO_CACHE_MAX_ROW_BYTES else None
+
+
+def _download_thumbnail(thumbnail_url: str, safe_id: str, page_url: str = None) -> str | None:
     """Download thumbnail image and save to THUMB_CACHE_DIR.
 
     The URL comes from a page chosen by a chat user, so it goes through the guard (public addresses
@@ -6153,16 +6373,20 @@ def _download_thumbnail(thumbnail_url: str, safe_id: str) -> str | None:
     if not is_safe_url(thumbnail_url):
         logger.warning(f"Blocked unsafe thumbnail URL: {thumbnail_url}")
         return None
+    if _disk_almost_full():
+        return None
     try:
         os.makedirs(THUMB_CACHE_DIR, exist_ok=True)
         persist_thumb = os.path.join(THUMB_CACHE_DIR, f"{safe_id}.jpg")
         data = _http_fetch(thumbnail_url, max_bytes=THUMB_MAX_BYTES, total_timeout=15.0,
+                           upstream=_get_active_proxy(page_url) or "",
                            headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'})
         if not _looks_like_image(data):
             logger.warning(f"Thumbnail from {thumbnail_url} is not an image; ignored")
             return None
         with open(persist_thumb, 'wb') as f:
             f.write(data)
+        _trim_thumbnails(len(data))
         return persist_thumb
     except Exception as e:
         logger.error(f"Failed to download thumbnail from {thumbnail_url}: {e}")
@@ -6200,7 +6424,7 @@ def _handle_link_info(bot, accid, msg, video_id: str):
             # Check if thumb still exists, or re-download if missing
             thumb_path = cached_thumb if cached_thumb and os.path.exists(cached_thumb) else None
             if not thumb_path and info.get("thumbnail") and not repeat:
-                thumb_path = _download_thumbnail(info["thumbnail"], safe_id)
+                thumb_path = _download_thumbnail(info["thumbnail"], safe_id, video_id)
                 if thumb_path:
                     database.set_cached_info(video_id, info_json, thumb_path)
             _display_link_info(bot, accid, msg, video_id, info, None if repeat else thumb_path)
@@ -6229,11 +6453,13 @@ def _handle_link_info(bot, accid, msg, video_id: str):
         return
 
     # 3. Handle thumbnail (persist it)
-    thumb_path = None if repeat else _download_thumbnail(info.get("thumbnail"), safe_id)
+    thumb_path = None if repeat else _download_thumbnail(info.get("thumbnail"), safe_id, video_id)
 
     # 4. Save to Cache
     try:
-        database.set_cached_info(video_id, json.dumps(info), thumb_path or "")
+        info_json = _info_cache_json(info)
+        if info_json and not _disk_almost_full():
+            database.set_cached_info(video_id, info_json, thumb_path or "")
     except Exception as e:
         logger.error(f"Failed to cache info for {video_id}: {e}")
 

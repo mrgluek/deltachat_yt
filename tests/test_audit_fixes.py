@@ -220,6 +220,9 @@ class TestH2Ssrf(Base):
         def fake_fetch(url, **kw):
             calls.append(kw)
             return b"<html>not an image</html>"
+        roomy = patch.object(bot, "_disk_almost_full", return_value=False)  # not about the host's disk
+        roomy.start()
+        self.addCleanup(roomy.stop)
         with patch.object(bot, "THUMB_CACHE_DIR", thumbs), patch.object(bot, "is_safe_url", return_value=True), \
                 patch.object(bot, "_http_fetch", side_effect=fake_fetch):
             self.assertIsNone(bot._download_thumbnail("https://img.example.org/t.jpg", "html"))
@@ -390,7 +393,7 @@ class TestH3LinkInfoLoad(Base):
         info = {"id": "x", "title": "T", "duration": 100, "thumbnail": "https://img.example.org/t.jpg", "formats": []}
         database.set_cached_info("https://youtu.be/repeatrepeat", json.dumps(info), "")
         with patch.object(bot, "_send", side_effect=lambda *a, **k: sent.append(k.get("file"))), \
-                patch.object(bot, "_download_thumbnail", side_effect=lambda u, s: thumbs.append(u) or "/tmp/t.jpg"), \
+                patch.object(bot, "_download_thumbnail", side_effect=lambda u, s, page_url=None: thumbs.append(u) or "/tmp/t.jpg"), \
                 patch.object(bot, "_is_dc_admin", return_value=False):
             for _ in range(4):
                 bot._handle_link_info(MagicMock(), 1, SimpleNamespace(id=1, chat_id=77, from_id=5), "https://youtu.be/repeatrepeat")

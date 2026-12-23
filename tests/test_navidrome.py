@@ -224,6 +224,7 @@ class TestNavidromeIntegration(unittest.TestCase):
         mock_bot = MagicMock()
         mock_event = MagicMock()
         mock_event.msg.id = 101
+        mock_event.msg.is_forwarded = False
         mock_event.msg.chat_id = 202
         mock_event.msg.from_id = 303
         mock_event.msg.text = "/ytms dQw4w9WgXcQ"
@@ -241,6 +242,7 @@ class TestNavidromeIntegration(unittest.TestCase):
         mock_bot = MagicMock()
         mock_event = MagicMock()
         mock_event.msg.id = 102
+        mock_event.msg.is_forwarded = False
         mock_event.msg.chat_id = 202
         mock_event.msg.from_id = 303
         mock_event.msg.text = "/ytms dQw4w9WgXcQ"

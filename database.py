@@ -422,6 +422,9 @@ def get_cached_info(video_id: str) -> tuple[str, str] | None:
         finally:
             conn.close()
 
+INFO_CACHE_MAX_ROWS = 2000
+
+
 def set_cached_info(video_id: str, info_json: str, thumb_path: str):
     """Store video metadata and thumbnail path in cache."""
     with _lock:
@@ -434,6 +437,9 @@ def set_cached_info(video_id: str, info_json: str, thumb_path: str):
             )
             # Cleanup old cache entries (older than 24h)
             cursor.execute("DELETE FROM info_cache WHERE created_at < CAST(strftime('%s','now') AS INTEGER) - 86400")
+            # and bound the table however fast new links arrive: the newest rows stay
+            cursor.execute("DELETE FROM info_cache WHERE rowid IN (SELECT rowid FROM info_cache "
+                           "ORDER BY created_at DESC, rowid DESC LIMIT -1 OFFSET ?)", (INFO_CACHE_MAX_ROWS,))
             conn.commit()
         finally:
             conn.close()

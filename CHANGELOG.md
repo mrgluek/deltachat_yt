@@ -2,6 +2,22 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.19.4] - 2026-12-23
+
+### Changed
+- **Hardening** of resource limits, request checks and network settings.
+- `/ytms` keeps a track that is already in the library and says so; the next track or part is still offered.
+- The same short reply ("please wait", usage) is not repeated to a user within a minute.
+
+### Fixed
+- Saving a track with a long title in a non-Latin script no longer fails with "File name too long".
+- A section of a video on a site that keeps the video ID in the link's query (`watch?v=`, `video?z=`) is cut from the right video.
+- Times that do not make a valid range are answered with an error.
+
+### Load
+- No new timer and no new database connection. In a test with 2000 stored links, a shown link costs 2.9 ms CPU (4.1 ms before), 4 database connections (as before) and 2 free-space checks.
+- Tests: `tests/test_resource_limits.py`.
+
 ## [1.19.3] - 2026-12-23
 
 ### Changed
