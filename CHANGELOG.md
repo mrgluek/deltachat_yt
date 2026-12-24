@@ -9,11 +9,15 @@ All notable changes to this project will be documented in this file.
 - Thumbnails and cover art are fetched over the same connection (proxy or direct) as the page they belong to.
 - `/ytms` keeps a track that is already in the library and says so; missing lyrics are added, the library scan is asked for again and the next track or part is still offered. A track appears in the library only once it is complete.
 - The same short reply ("please wait", usage) is not repeated to a user within a minute.
+- Stricter checks for admin commands; `/rmtransport` works in a private chat only, like `/addtransport`.
+- A size or duration refusal is answered at once instead of being tried on every download channel.
 
 ### Fixed
 - Saving a track with a long title in a non-Latin script no longer fails with "File name too long".
 - A section of a video on a site that keeps the video ID in the link's query (`watch?v=`, `video?z=`) is cut from the right video.
 - Times that do not make a valid range are answered with an error.
+- Section, chapter and part commands work for links that end in `#...`.
+- Links are recognised as Yandex Music by their host name.
 
 ### Load
 - No new timer and no new database connection. In a test with 2000 stored links, a shown link costs 2.9 ms CPU (4.1 ms before), 4 database connections (as before) and 2 free-space checks.

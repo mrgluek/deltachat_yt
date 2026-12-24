@@ -54,7 +54,7 @@ A simple Delta Chat bot that downloads YouTube videos and audio via `yt-dlp`. De
 - `/donate` - Support the project.
 - `/transports` - Show mail relays: relay used for sending, send queue, incoming status and storage (Admin only).
 - `/addtransport` - Add a backup mail relay (Admin only).
-- `/rmtransport <addr>` - Remove a mail relay (Admin only).
+- `/rmtransport <addr>` - Remove a mail relay (Admin only, private chat).
 
 Relay selection and failover are handled by the Delta Chat core (2.61+): it keeps sending through the relay that last worked and moves to the next one only if it cannot connect, so the relay used for sending can differ from the account's main address. `/transports` shows which relay that is, the core's send queue, and per relay the incoming status, the last received message and mailbox storage. The former `/setprimary` and `/resilient` commands are deprecated and only reply with this explanation.
 
@@ -112,7 +112,7 @@ A plain `/help` sent in a group chat is answered in a private 1:1 chat with the 
    ```
 
 6. Add the bot in Delta Chat and send `/initadmin` in a private 1:1 chat to claim ownership.
-   *(Note: For security reasons, sensitive commands such as `/initadmin` and `/addtransport` can only be used in private 1:1 chats).*
+   *(Note: For security reasons, sensitive commands such as `/initadmin`, `/addtransport` and `/rmtransport` can only be used in private 1:1 chats).*
 
 7. Updates:
    Run `./update.sh` (e.g. from cron) to deploy the newest release: the highest `vX.Y.Z` tag, from GitHub or, when GitHub is unreachable, from the Forgejo mirror; `-f` rebuilds the container without changes. Commits on `main` that are not released yet are not deployed. In `.env.local`, `UPDATE_REF=v1.10.1` stays on that release (to roll back; remove it to follow new releases again), `UPDATE_REF=main` follows the branch, and `MONITOR_URL` pings a healthcheck on start, success and failure. Pushing a `vX.Y.Z` tag publishes the GitHub release with that version's `CHANGELOG.md` section.

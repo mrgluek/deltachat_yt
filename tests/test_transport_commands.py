@@ -27,6 +27,7 @@ class TestTransportCommands(unittest.TestCase):
         self.mock_event = MagicMock()
         self.mock_event.msg.from_id = 100
         self.mock_event.msg.chat_id = 10
+        self.mock_event.msg.is_forwarded = False  # a bool on real messages
         self.accid = 1
 
     def tearDown(self):

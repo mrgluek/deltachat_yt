@@ -890,7 +890,7 @@ def _download_yandex_track(track_id: str, token: str, filepath: str):
 
 def _make_yt_url(video_id: str) -> str:
     if video_id.startswith("http://") or video_id.startswith("https://"):
-        if "music.yandex." in video_id and _active_yandex_tld:
+        if _active_yandex_tld and _is_yandex_music_url(video_id):
             video_id = re.sub(r'(https?://music\.yandex\.)(?:ru|com|by|kz|uz)(/)', f'\\g<1>{_active_yandex_tld}\\2', video_id)
         return video_id
     return f"https://youtu.be/{video_id}"
@@ -1005,12 +1005,13 @@ def _get_base_video_id(video_id: str) -> str:
         return m_yt.group(1)
     if video_id.startswith(("http://", "https://")):
         # other sites may name the video in the query (watch?v=...): drop only the time range
-        if "?" not in video_id.partition("#")[0]:
-            return video_id
-        parts = urllib.parse.urlsplit(video_id)
+        # no fragment: a later "?start=...&end=..." is appended to the end and must stay a query
+        base = video_id.partition("#")[0]
+        if "?" not in base:
+            return base
+        parts = urllib.parse.urlsplit(base)
         query = "&".join(p for p in parts.query.split("&") if p.partition("=")[0] not in ("t", "start", "end"))
-        # no fragment: a later "&start=...&end=..." is appended to the end and must stay in the query
-        return urllib.parse.urlunsplit(parts._replace(query=query, fragment=""))
+        return urllib.parse.urlunsplit(parts._replace(query=query))
     base = video_id.split('?')[0].split('&')[0]
     m_range = re.match(r'^([a-zA-Z0-9_-]{11,16})_\d+_\d+$', base)
     if m_range:
@@ -1295,6 +1296,14 @@ def _url_host(url: str) -> str:
 
 def _is_yandex_url(url: str) -> bool:
     return bool(_YANDEX_HOST_RE.search(_url_host(url)))
+
+
+_YANDEX_MUSIC_HOST_RE = re.compile(r'^(?:www\.)?music\.yandex\.(?:ru|by|kz|uz|com)$')
+
+
+def _is_yandex_music_url(url: str) -> bool:
+    """A Yandex Music link by its host, not one that only mentions it."""
+    return bool(_YANDEX_MUSIC_HOST_RE.match(_url_host(url)))
 
 
 def _is_ru_service_url(url: str) -> bool:
@@ -1951,7 +1960,7 @@ async def _fetch_video_info(video_id: str, use_cookies: bool = True, custom_prox
                             slot_wait: float | None = SLOT_WAIT_DOWNLOAD) -> tuple[dict | None, str | None]:
     """Fetch video metadata without downloading. Returns (info, error_msg)."""
     url = _make_yt_url(video_id)
-    if "music.yandex." in url:
+    if _is_yandex_music_url(url):
         token = os.getenv("YANDEX_TOKEN")
         if not token:
             return None, "YANDEX_TOKEN is not set. Yandex Music now requires a token due to API changes. Please configure it in your .env."
@@ -1997,6 +2006,9 @@ async def _fetch_video_info(video_id: str, use_cookies: bool = True, custom_prox
         return None, "The bot is busy right now, please try again in a minute."
     except asyncio.TimeoutError:
         return None, "Timeout (30s)"
+    except OutputTooLarge:
+        logger.warning(f"Info fetch for {video_id} printed more than {TOOL_MAX_STDOUT_BYTES} bytes")
+        return None, TOO_MUCH_DATA_ERROR
     except Exception as e:
         logger.error(f"Failed to fetch info for {video_id}: {e}")
         return None, _public_error(e)
@@ -2119,7 +2131,7 @@ async def _fetch_video_info_with_fallback(video_id: str, budget: float | None = 
             if error and _is_video_error(error):
                 logger.info(f"Fast-failing video info fallback search, the error is about the video: {error}")
                 break
-            if error and error.startswith("The bot is busy"):
+            if error and (error.startswith("The bot is busy") or _is_limit_refusal(error)):
                 break
     else:
         if not info and configs and count_failure:
@@ -2338,6 +2350,9 @@ async def _download_video(video_id: str, output_dir: str, max_height: int = 480,
     except DownloadStalled:
         logger.warning(f"Download of {video_id} through a proxy stalled: no data for {PROXY_STALL_SECONDS} s")
         return None, None, f"⏱ Download stalled (no data for {PROXY_STALL_SECONDS} s)"
+    except OutputTooLarge:
+        logger.warning(f"Video download of {video_id} printed more than {TOOL_MAX_STDOUT_BYTES} bytes")
+        return None, None, TOO_MUCH_DATA_ERROR
     except DirTooLarge:
         logger.warning(f"Video download of {video_id} killed: more than {MAX_VIDEO_DIR_BYTES // (1024 * 1024)} MB on disk")
         return None, None, f"📦 Video exceeds {MAX_FILESIZE_MB} MB size limit"
@@ -2684,7 +2699,7 @@ def _process_subtitles_and_lyrics(output_dir: str, safe_id: str, audio_path: str
 
 async def _download_audio(video_id: str, output_dir: str, duration: int, start_time: int = None, end_time: int = None, use_cookies: bool = True, custom_proxy: str = None, player_client: str = None, for_slicing: bool = False) -> tuple[str | None, dict | None, str | None]:
     url = _make_yt_url(video_id)
-    if "music.yandex." in url:
+    if _is_yandex_music_url(url):
         token = os.getenv("YANDEX_TOKEN")
         if not token:
             return None, None, "YANDEX_TOKEN is not set. Yandex Music now requires a token due to API changes. Please configure it in your .env."
@@ -3102,6 +3117,9 @@ async def _download_audio(video_id: str, output_dir: str, duration: int, start_t
     except DownloadStalled:
         logger.warning(f"Download of {video_id} through a proxy stalled: no data for {PROXY_STALL_SECONDS} s")
         return None, None, f"⏱ Download stalled (no data for {PROXY_STALL_SECONDS} s)"
+    except OutputTooLarge:
+        logger.warning(f"Audio download of {video_id} printed more than {TOOL_MAX_STDOUT_BYTES} bytes")
+        return None, None, TOO_MUCH_DATA_ERROR
     except DirTooLarge:
         logger.warning(f"Audio download of {video_id} killed: more than {dir_cap // (1024 * 1024)} MB on disk")
         return None, None, f"📦 Audio file exceeds {MAX_FILESIZE_MB} MB"
@@ -3969,7 +3987,7 @@ async def _do_ytms(bot, accid, msg, video_id: str):
                             )
                             if dl_err:
                                 last_error = dl_err
-                                if dl_err.startswith(BUSY_PREFIX) or _is_video_error(dl_err):
+                                if dl_err.startswith(BUSY_PREFIX) or _is_video_error(dl_err) or _is_limit_refusal(dl_err):
                                     break
                                 continue
                             if dl_path and os.path.exists(dl_path):
@@ -3990,7 +4008,7 @@ async def _do_ytms(bot, accid, msg, video_id: str):
                             shutil.rmtree(tmpdir, ignore_errors=True)
                             _stat_channel.set(None)
                     if not filepath:
-                        if last_error and not last_error.startswith(BUSY_PREFIX):
+                        if last_error and not last_error.startswith(BUSY_PREFIX) and not _is_limit_refusal(last_error):
                             _note_all_failed(_kind_of_request("audio", *_parse_time_param(video_id)), video_id)
                         _react(bot, accid, req_msg_id, "❌")
                         _send(bot, accid, chat_id, f"❌ {last_error or 'Download failed'}")
@@ -4865,7 +4883,7 @@ async def _do_download(bot, accid, msg, video_id: str, download_type: str, edit_
                             _react(bot, accid, req_msg_id, "❌")
                             _send(bot, accid, chat_id, f"❌ {error}")
                             return
-                        if "exceeds" in error.lower() or "size limit" in error.lower() or "longer than" in error.lower():
+                        if _is_limit_refusal(error):
                             _react(bot, accid, req_msg_id, "❌")
                             _send(bot, accid, chat_id, f"❌ {error}")
                             return
@@ -5173,6 +5191,17 @@ def _error_class(text) -> str:
     if "http error 403" in low or "forbidden" in low:
         return "forbidden"
     return "other"
+
+
+TOO_MUCH_DATA_ERROR = "📦 The data for this link is too large to process."
+
+
+def _is_limit_refusal(error) -> bool:
+    """One of the bot's size or duration limits (not a timeout or stall, which also start with ⏱):
+    another channel would get the same result, so none is tried."""
+    text = str(error or "")
+    return (text.startswith("📦") or text.startswith("⏱ This recording is too long")
+            or (text.startswith("⏱") and "longer than" in text))
 
 
 def _is_video_error(text) -> bool:
@@ -5789,6 +5818,11 @@ def transports_command(bot, accid, event):
     """Show configured transports (mail relays) and their status."""
     msg = event.msg
     logger.info(f"Received /transports command in chat {msg.chat_id} from {msg.from_id}")
+    if getattr(msg, "is_forwarded", False):
+        # a forwarded text comes from the admin's contact id but was written by someone else
+        _notice(bot, accid, msg, "❌ /transports does not run on forwarded messages. Type the command yourself.")
+        return
+
     if not _is_dc_admin(bot, accid, msg.from_id):
         _notice(bot, accid, msg, "❌ Only the bot administrator can use /transports.")
         return
@@ -5857,6 +5891,11 @@ def _is_private_chat(bot, accid, chat_id) -> bool:
 def addtransport_command(bot, accid, event):
     """Add a backup mail relay (transport). Admin only."""
     msg = event.msg
+    if getattr(msg, "is_forwarded", False):
+        # a forwarded text comes from the admin's contact id but was written by someone else
+        _notice(bot, accid, msg, "❌ /addtransport does not run on forwarded messages. Type the command yourself.")
+        return
+
     if not _is_dc_admin(bot, accid, msg.from_id):
         _notice(bot, accid, msg, "❌ Only the bot administrator can use /addtransport.")
         return
@@ -5922,8 +5961,17 @@ def resilient_command(bot, accid, event):
 def rmtransport_command(bot, accid, event):
     """Remove a mail relay (transport). Admin only."""
     msg = event.msg
+    if getattr(msg, "is_forwarded", False):
+        # a forwarded text comes from the admin's contact id but was written by someone else
+        _notice(bot, accid, msg, "❌ /rmtransport does not run on forwarded messages. Type the command yourself.")
+        return
+
     if not _is_dc_admin(bot, accid, msg.from_id):
         _notice(bot, accid, msg, "❌ Only the bot administrator can use /rmtransport.")
+        return
+
+    if not _is_private_chat(bot, accid, msg.chat_id):
+        _send(bot, accid, msg.chat_id, "❌ For security reasons, /rmtransport can only be used in a private 1:1 chat with the bot.")
         return
 
     addr = event.payload.strip() if event.payload else ""
@@ -6043,6 +6091,11 @@ def donate_command(bot, accid, event):
 @dc_cli.on(events.NewMessage(command="/initadmin"))
 def initadmin_command(bot, accid, event):
     msg = event.msg
+    if getattr(msg, "is_forwarded", False):
+        # claiming the bot has to be typed by the person who claims it
+        _notice(bot, accid, msg, "❌ /initadmin does not run on forwarded messages. Type the command yourself.")
+        return
+
     if not _is_private_chat(bot, accid, msg.chat_id):
         _send(bot, accid, msg.chat_id, "❌ For security reasons, /initadmin can only be used in a private 1:1 chat with the bot.")
         return

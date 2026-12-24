@@ -334,6 +334,9 @@ class SectionBase(unittest.TestCase):
             ("https://vimeo.com/1?share=copy#x", "https://vimeo.com/1?share=copy"),
             ("https://vimeo.com/1?t=5#x", "https://vimeo.com/1"),
             ("https://vimeo.com/1?#x", "https://vimeo.com/1"),
+            ("https://vimeo.com/1#t=30", "https://vimeo.com/1"),
+            ("https://peertube.example.com/w/abc#comments", "https://peertube.example.com/w/abc"),
+            ("https://vimeo.com/1#a?b", "https://vimeo.com/1"),
         ):
             with self.subTest(url=url):
                 self.assertEqual(bot._get_base_video_id(url), base)
@@ -344,7 +347,7 @@ class SectionBase(unittest.TestCase):
         with patch.object(database, "DB_PATH", os.path.join(folder, "t.db")):
             database.init_db()
             for url in ("https://vimeo.com/1?share=copy#x", "https://vimeo.com/1?share=copy&t=5#x",
-                        "https://vimeo.com/2?share=copy"):
+                        "https://vimeo.com/2?share=copy", "https://vimeo.com/3#t=30", "https://vimeo.com/4#a?b"):
                 with self.subTest(url=url):
                     base = bot._get_base_video_id(url)  # as the buttons of a listing are built
                     short_id = bot._get_cache_id(base)
@@ -576,6 +579,136 @@ class Replies(Case):
         self.assertTrue(bot._reply_allowed(1, "x", now=100.0))
         self.assertFalse(bot._reply_allowed(1, "x", now=159.0))
         self.assertTrue(bot._reply_allowed(1, "x", now=161.0))
+
+
+class AdminCommands(Case):
+    def setUp(self):
+        super().setUp()
+        self.use(patch.object(bot, "_is_dc_admin", return_value=True))
+        self.private = self.use(patch.object(bot, "_is_private_chat", return_value=True))
+        self.send = self.use(patch.object(bot, "_send"))
+        self.rpc_bot = MagicMock()
+        self.rpc_bot.rpc.list_transports.return_value = [{"addr": "a@example.com"}, {"addr": "b@example.com"}]
+
+    def _run(self, command, payload="", forwarded=False):
+        event = _event(forwarded=forwarded)
+        event.payload = payload
+        command(self.rpc_bot, 1, event)
+
+    def test_forwarded_commands_do_not_run(self):
+        for command, payload in ((bot.addtransport_command, "DCACCOUNT:relay.example.com"),
+                                 (bot.addtransport_command, "c@example.com password"),
+                                 (bot.rmtransport_command, "a@example.com"),
+                                 (bot.transports_command, ""), (bot.initadmin_command, "")):
+            with self.subTest(command=command.__name__, payload=payload), patch.object(bot, "_link_info_hits", {}):
+                self.rpc_bot.reset_mock()
+                self.send.reset_mock()
+                with patch.object(database, "set_admin_fingerprint") as claim, \
+                     patch.object(bot, "_get_contact_fingerprint", return_value="A" * 40):
+                    self._run(command, payload, forwarded=True)
+                self.assertEqual(self.rpc_bot.rpc.method_calls, [])
+                claim.assert_not_called()
+                self.assertIn("forwarded", self.send.call_args.args[3])
+
+    def test_a_relay_is_removed_from_a_private_chat_only(self):
+        self.private.return_value = False
+        self._run(bot.rmtransport_command, "a@example.com")
+        self.rpc_bot.rpc.delete_transport.assert_not_called()
+        self.assertIn("private 1:1 chat", self.send.call_args.args[3])
+        self.private.return_value = True
+        self._run(bot.rmtransport_command, "a@example.com")
+        self.rpc_bot.rpc.delete_transport.assert_called_once_with(1, "a@example.com")
+
+
+class YandexByHost(unittest.TestCase):
+    OTHER = ("https://vimeo.com/1?ref=music.yandex.ru/album/1/track/2",
+             "https://example.com/w/x?u=music.yandex.ru/track/999",
+             "https://music.yandex.ru.example.com/track/999")
+
+    def setUp(self):
+        for patcher in (patch.dict(os.environ, {"YANDEX_TOKEN": "t"}), patch.object(bot, "_active_yandex_tld", "kz")):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_only_a_yandex_music_host_uses_its_api(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        for url in self.OTHER:
+            with self.subTest(url=url), \
+                 patch.object(bot, "_run_ytdlp", new=AsyncMock(return_value=(1, b"", b"ERROR: x"))) as ytdlp, \
+                 patch.object(bot, "_fetch_yandex_metadata", side_effect=ValueError("no")) as api:
+                self.assertEqual(bot._make_yt_url(url), url)
+                asyncio.run(bot._fetch_video_info(url))
+                asyncio.run(bot._download_audio(url, folder, 10))
+                api.assert_not_called()
+                self.assertTrue(ytdlp.await_count)
+        url = "https://music.yandex.ru/album/1/track/2"
+        self.assertEqual(bot._make_yt_url(url), "https://music.yandex.kz/album/1/track/2")
+        with patch.object(bot, "_fetch_yandex_metadata", return_value={"title": "t"}) as api:
+            asyncio.run(bot._fetch_video_info(url))
+        api.assert_called_once()
+
+
+class LimitsAreFinal(Case):
+    """A size or duration refusal costs one run, not one per channel and resolution."""
+    CONFIGS = [{"use_cookies": False, "proxy": "", "name": f"c{i}", "desc": "x"} for i in range(4)]
+    URL = f"https://youtu.be/{VID}"
+
+    def setUp(self):
+        super().setUp()
+        for name, value in (("_get_fallback_configs", self.CONFIGS), ("_check_disk_space", True),
+                            ("_find_cached_file", None), ("is_safe_url", True)):
+            self.use(patch.object(bot, name, return_value=value))
+        self.send = self.use(patch.object(bot, "_send"))
+        self.use(patch.object(bot, "_react"))
+        self.alert = self.use(patch.object(bot, "_note_all_failed"))
+
+    def _info(self):
+        self.use(patch.object(bot, "_fetch_video_info_with_fallback",
+                              new=AsyncMock(return_value=({"duration": 100, "extractor": "youtube"}, None, 0))))
+
+    def _save(self, error):
+        config = ("http://nav", "user", "password", None, None, self.dir)
+        with patch.object(bot, "_get_navidrome_config", return_value=config), \
+             patch.object(bot, "_download_audio", new=AsyncMock(return_value=(None, None, error))) as download:
+            asyncio.run(bot._do_ytms(MagicMock(), 1, _msg(), self.URL))
+        return download.await_count
+
+    def test_saving_stops_at_the_first_refusal(self):
+        self._info()
+        for error in ("📦 Audio file exceeds 50 MB", "⏱ Audio is longer than 120 minutes",
+                      "⏱ This recording is too long to cut sections from (limit 4 hours)"):
+            with self.subTest(error=error):
+                self.assertEqual(self._save(error), 1)
+        self.alert.assert_not_called()
+
+    def test_a_timeout_or_stall_still_goes_to_the_next_channel(self):
+        self._info()
+        for error in ("⏱ Download timed out (5 min limit)", "⏱ Download stalled (no data for 60 s)"):
+            with self.subTest(error=error):
+                self.assertEqual(self._save(error), 4)
+
+    def test_too_much_output_ends_the_info_fetch_after_one_run(self):
+        with patch.object(bot, "_run_ytdlp", new=AsyncMock(side_effect=bot.OutputTooLarge())) as run:
+            info, error, _ = asyncio.run(bot._fetch_video_info_with_fallback(self.URL))
+        self.assertEqual((info, run.await_count), (None, 1))
+        self.assertIn("too large", error)
+
+    def test_too_much_output_ends_a_download_after_one_run(self):
+        self._info()
+        for kind in ("video", "audio"):
+            with self.subTest(kind=kind), \
+                 patch.object(bot, "_run_ytdlp", new=AsyncMock(side_effect=bot.OutputTooLarge())) as run:
+                asyncio.run(bot._do_download(MagicMock(), 1, _msg(), VID, kind))
+                self.assertEqual(run.await_count, 1)
+                self.assertIn("too large", self.send.call_args.args[3])
+
+    def test_a_video_that_is_too_big_is_still_tried_at_lower_resolutions_on_one_channel(self):
+        self._info()
+        error = "📦 Video exceeds 50 MB size limit"
+        with patch.object(bot, "_download_video", new=AsyncMock(return_value=(None, None, error))) as download:
+            asyncio.run(bot._do_download(MagicMock(), 1, _msg(), VID, "video"))
+        self.assertEqual([c.kwargs["max_height"] for c in download.await_args_list], [480, 360, 240, 144])
 
 
 if __name__ == "__main__":
